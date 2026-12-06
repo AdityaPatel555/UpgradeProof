@@ -1,7 +1,7 @@
 //! Deterministic CLI helper for seeding `Sample Notes` v1 fixtures, migrating, and verifying continuity.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sample_notes_core::fixtures::{generate_v1_fixture, FixturePreset, DEFAULT_FIXTURE_SEED};
@@ -9,7 +9,7 @@ use sample_notes_core::migration::{init_or_load_v2_with_migration, migrate_v1_to
 #[cfg(feature = "test-broken-migration")]
 use sample_notes_core::migration::{migrate_v1_to_v2_broken, BrokenMigrationFault};
 use sample_notes_core::state::{StateV1, StateV2};
-use sample_notes_core::store::save_state_v1_atomic;
+use sample_notes_core::store::{save_state_v1_atomic, write_json_file_atomic};
 use sample_notes_core::verifier::{verify_v1_to_v2_continuity, VerificationStatus};
 
 fn print_usage() {
@@ -25,14 +25,10 @@ fn print_usage() {
     );
 }
 
-fn write_pretty_json<T: serde::Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(path, format!("{json}\n")).map_err(|e| e.to_string())
+fn write_pretty_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    write_json_file_atomic(path, value)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn run_seed(args: &[String]) -> Result<(), String> {

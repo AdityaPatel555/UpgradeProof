@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 import hashlib
 from types import MappingProxyType
 from typing import Any
@@ -20,6 +21,8 @@ from upgradeproof.domain.models import (
     parse_utc_timestamp,
     validate_identifier,
     validate_non_empty_text,
+    validate_strict_bool,
+    validate_strict_int,
 )
 from upgradeproof.domain.statuses import (
     EXPECTED_VERDICT_BY_TERMINAL_STATUS,
@@ -28,6 +31,7 @@ from upgradeproof.domain.statuses import (
     RunLifecycleStatus,
     TestVerdict,
     evaluate_assertion_verdict,
+    validate_status_and_verdict,
 )
 from upgradeproof.planning.planner import ExecutionPlan, PlannedAssertion, PlanPhaseName
 
@@ -167,6 +171,14 @@ class IllegalStateTransitionError(ValueError):
         super().__init__(f"illegal transition {from_status.value} -> {to_status.value}: {reason}")
 
 
+class ReconstructionMode(StrEnum):
+    """Indicates whether a state machine holds a verified lifecycle audit trail or a snapshot checkpoint."""
+
+    CREATED = "created"
+    VERIFIED_HISTORY = "verified_history"
+    SNAPSHOT_CHECKPOINT = "snapshot_checkpoint"
+
+
 @dataclass(frozen=True, slots=True)
 class TransitionRecord:
     """Immutable audit record of a single run lifecycle state entry or transition."""
@@ -179,6 +191,7 @@ class TransitionRecord:
     reason: str | None = None
     error_code: str | None = None
     metadata: MappingProxyType[str, Any] = MappingProxyType({})
+    is_checkpoint: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,8 +241,14 @@ def _event_type_for_transition(
     from_status: RunLifecycleStatus | None,
     to_status: RunLifecycleStatus,
 ) -> str:
-    if from_status is None and to_status is RunLifecycleStatus.CREATED:
-        return "run.created"
+    if from_status is None:
+        if to_status is RunLifecycleStatus.CREATED:
+            return "run.created"
+        raise DomainValidationError(
+            "event_type",
+            f"cannot derive transition event type for non-CREATED entry '{to_status.value}' without from_status",
+            code="INVALID_TRANSITION_EVENT",
+        )
     if to_status in (RunLifecycleStatus.PASSED, RunLifecycleStatus.SIMULATED):
         return "run.completed"
     if to_status in (
@@ -243,6 +262,431 @@ def _event_type_for_transition(
     if to_status is RunLifecycleStatus.CANCELLED:
         return "run.cancelled"
     return "run.phase_changed"
+
+
+def _event_type_for_record(record: TransitionRecord) -> str:
+    if record.is_checkpoint:
+        return "run.checkpoint_reconstructed"
+    return _event_type_for_transition(record.from_status, record.to_status)
+
+
+def _build_record_event_payload(
+    record: TransitionRecord,
+    *,
+    execution_mode: ExecutionMode,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": record.to_status.value,
+        "execution_mode": execution_mode.value,
+    }
+    if record.from_status is not None:
+        payload["from_status"] = record.from_status.value
+    if record.verdict is not None:
+        payload["verdict"] = record.verdict.value
+    if record.reason is not None:
+        payload["reason"] = record.reason
+    if record.error_code is not None:
+        payload["error_code"] = record.error_code
+    if record.is_checkpoint:
+        payload["checkpoint"] = True
+    if record.metadata:
+        payload["metadata"] = dict(record.metadata)
+    return payload
+
+
+def _normalize_transition_record(
+    record: TransitionRecord,
+    *,
+    index: int,
+    execution_mode: ExecutionMode,
+) -> TransitionRecord:
+    prefix = f"history[{index}]"
+    if not isinstance(record, TransitionRecord):
+        raise DomainValidationError(
+            prefix,
+            f"expected TransitionRecord, got {type(record).__name__}",
+            code="INVALID_TRANSITION_RECORD",
+        )
+    seq = validate_strict_int(record.sequence, field=f"{prefix}.sequence", minimum=1)
+    if record.from_status is not None and not isinstance(record.from_status, RunLifecycleStatus):
+        raise DomainValidationError(
+            f"{prefix}.from_status",
+            f"expected RunLifecycleStatus or None, got {type(record.from_status).__name__}",
+            code="INVALID_TRANSITION_RECORD",
+        )
+    if not isinstance(record.to_status, RunLifecycleStatus):
+        raise DomainValidationError(
+            f"{prefix}.to_status",
+            f"expected RunLifecycleStatus, got {type(record.to_status).__name__}",
+            code="INVALID_TRANSITION_RECORD",
+        )
+    if record.verdict is not None and not isinstance(record.verdict, TestVerdict):
+        raise DomainValidationError(
+            f"{prefix}.verdict",
+            f"expected TestVerdict or None, got {type(record.verdict).__name__}",
+            code="INVALID_TRANSITION_RECORD",
+        )
+    is_checkpoint = validate_strict_bool(record.is_checkpoint, field=f"{prefix}.is_checkpoint")
+    if is_checkpoint:
+        raise DomainValidationError(
+            f"{prefix}.is_checkpoint",
+            "checkpoint records cannot be supplied as verified transition history",
+            code="CHECKPOINT_IN_HISTORY",
+        )
+    ts = parse_utc_timestamp(record.occurred_at, field=f"{prefix}.occurred_at")
+    clean_reason = (
+        validate_non_empty_text(record.reason, field=f"{prefix}.reason", max_length=512)
+        if record.reason is not None
+        else None
+    )
+    clean_error_code = (
+        validate_non_empty_text(record.error_code, field=f"{prefix}.error_code", max_length=64)
+        if record.error_code is not None
+        else None
+    )
+    frozen_meta = _freeze_json_mapping(record.metadata, field=f"{prefix}.metadata")
+    if "execution_mode" in frozen_meta and frozen_meta["execution_mode"] != execution_mode.value:
+        raise DomainValidationError(
+            f"{prefix}.metadata.execution_mode",
+            (
+                f"history metadata execution_mode {frozen_meta['execution_mode']!r} "
+                f"does not match run execution_mode '{execution_mode.value}'"
+            ),
+            code="HISTORY_EXECUTION_MODE_MISMATCH",
+        )
+    validate_status_and_verdict(record.to_status, record.verdict, execution_mode)
+    return TransitionRecord(
+        sequence=seq,
+        from_status=record.from_status,
+        to_status=record.to_status,
+        occurred_at=ts,
+        verdict=record.verdict,
+        reason=clean_reason,
+        error_code=clean_error_code,
+        metadata=frozen_meta,
+        is_checkpoint=False,
+    )
+
+
+def _validate_transition_history(
+    history: Sequence[TransitionRecord],
+    *,
+    run: TestRun,
+    plan: ExecutionPlan | None,
+) -> list[TransitionRecord]:
+    """Validates every record and transition in a supplied lifecycle history against run and plan."""
+    if isinstance(history, (str, bytes, bytearray, Mapping)) or not isinstance(history, Sequence):
+        raise DomainValidationError(
+            "history",
+            f"expected sequence of TransitionRecord, got {type(history).__name__}",
+            code="INVALID_TRANSITION_HISTORY",
+        )
+    if not history:
+        raise DomainValidationError(
+            "history",
+            "transition history must not be empty",
+            code="EMPTY_TRANSITION_HISTORY",
+        )
+
+    normalized: list[TransitionRecord] = []
+    for idx, raw_record in enumerate(history):
+        rec = _normalize_transition_record(
+            raw_record,
+            index=idx,
+            execution_mode=run.execution_mode,
+        )
+        expected_seq = idx + 1
+        if rec.sequence != expected_seq:
+            raise DomainValidationError(
+                f"history[{idx}].sequence",
+                f"expected contiguous sequence {expected_seq}, got {rec.sequence}",
+                code="NON_CONTIGUOUS_SEQUENCE",
+            )
+
+        if idx == 0:
+            if rec.from_status is not None or rec.to_status is not RunLifecycleStatus.CREATED:
+                raise DomainValidationError(
+                    "history[0]",
+                    (
+                        "initial history record must represent CREATED entry "
+                        "(from_status=None, to_status=CREATED), got "
+                        f"from_status={rec.from_status.value if rec.from_status is not None else None!r}, "
+                        f"to_status={rec.to_status.value!r}"
+                    ),
+                    code="INVALID_INITIAL_HISTORY_RECORD",
+                )
+            if rec.occurred_at < run.started_at:
+                raise DomainValidationError(
+                    "history[0].occurred_at",
+                    (
+                        f"initial history timestamp {rec.occurred_at.isoformat()} precedes "
+                        f"run started_at {run.started_at.isoformat()}"
+                    ),
+                    code="HISTORY_TIMESTAMP_PRECEDES_START",
+                )
+        else:
+            prev = normalized[-1]
+            if prev.to_status.is_terminal:
+                raise DomainValidationError(
+                    f"history[{idx}]",
+                    f"transition recorded after terminal state '{prev.to_status.value}'",
+                    code="TRANSITION_AFTER_TERMINAL",
+                )
+            if rec.from_status is not prev.to_status:
+                raise DomainValidationError(
+                    f"history[{idx}].from_status",
+                    (
+                        f"broken transition chain: expected from_status '{prev.to_status.value}', "
+                        f"got '{rec.from_status.value if rec.from_status is not None else None}'"
+                    ),
+                    code="BROKEN_TRANSITION_CHAIN",
+                )
+            legal = allowed_transitions(
+                prev.to_status,
+                execution_mode=run.execution_mode,
+                plan=plan,
+            )
+            if rec.to_status not in legal:
+                raise DomainValidationError(
+                    f"history[{idx}]",
+                    (
+                        f"illegal lifecycle transition '{prev.to_status.value}' -> "
+                        f"'{rec.to_status.value}' (execution_mode={run.execution_mode.value})"
+                    ),
+                    code="ILLEGAL_HISTORY_TRANSITION",
+                )
+            if rec.occurred_at < prev.occurred_at:
+                raise DomainValidationError(
+                    f"history[{idx}].occurred_at",
+                    (
+                        f"transition timestamp {rec.occurred_at.isoformat()} precedes "
+                        f"previous timestamp {prev.occurred_at.isoformat()}"
+                    ),
+                    code="NON_MONOTONIC_TIMESTAMP",
+                )
+
+        normalized.append(rec)
+
+    last = normalized[-1]
+    if last.to_status is not run.status:
+        raise DomainValidationError(
+            "history",
+            f"last history state '{last.to_status.value}' does not match run status '{run.status.value}'",
+            code="HISTORY_STATUS_MISMATCH",
+        )
+    if last.verdict is not run.verdict:
+        raise DomainValidationError(
+            "history",
+            (
+                f"last history verdict '{last.verdict.value if last.verdict is not None else None}' "
+                f"does not match run verdict '{run.verdict.value if run.verdict is not None else None}'"
+            ),
+            code="HISTORY_VERDICT_MISMATCH",
+        )
+    if (
+        last.error_code is not None
+        and run.error_code is not None
+        and last.error_code != run.error_code
+    ):
+        raise DomainValidationError(
+            "history",
+            f"last history error_code '{last.error_code}' does not match run error_code '{run.error_code}'",
+            code="HISTORY_ERROR_CODE_MISMATCH",
+        )
+    if run.status.is_terminal and last.occurred_at != run.finished_at:
+        assert run.finished_at is not None
+        raise DomainValidationError(
+            "history",
+            (
+                f"final history timestamp {last.occurred_at.isoformat()} does not match "
+                f"run finished_at {run.finished_at.isoformat()}"
+            ),
+            code="HISTORY_TIMESTAMP_MISMATCH",
+        )
+    return normalized
+
+
+def _validate_events(
+    events: Sequence[RunEvent],
+    *,
+    run: TestRun,
+    history: Sequence[TransitionRecord],
+) -> list[RunEvent]:
+    """Validates supplied events one-to-one against validated transition history and run."""
+    if isinstance(events, (str, bytes, bytearray, Mapping)) or not isinstance(events, Sequence):
+        raise DomainValidationError(
+            "events",
+            f"expected sequence of RunEvent, got {type(events).__name__}",
+            code="INVALID_RUN_EVENTS",
+        )
+    if len(events) != len(history):
+        raise DomainValidationError(
+            "events",
+            f"event count ({len(events)}) does not match transition history count ({len(history)})",
+            code="EVENT_HISTORY_COUNT_MISMATCH",
+        )
+
+    seen_ids: set[str] = set()
+    seen_sequences: set[int] = set()
+    validated: list[RunEvent] = []
+
+    for idx, (evt, record) in enumerate(zip(events, history, strict=True)):
+        prefix = f"events[{idx}]"
+        if not isinstance(evt, RunEvent):
+            raise DomainValidationError(
+                prefix,
+                f"expected RunEvent, got {type(evt).__name__}",
+                code="INVALID_RUN_EVENT",
+            )
+        if evt.run_id != run.id:
+            raise DomainValidationError(
+                f"{prefix}.run_id",
+                f"event '{evt.id}' belongs to run '{evt.run_id}', expected '{run.id}'",
+                code="EVENT_RUN_ID_MISMATCH",
+            )
+        if evt.id in seen_ids:
+            raise DomainValidationError(
+                f"{prefix}.id",
+                f"duplicate event id '{evt.id}'",
+                code="DUPLICATE_EVENT_ID",
+            )
+        seen_ids.add(evt.id)
+
+        if evt.sequence in seen_sequences:
+            raise DomainValidationError(
+                f"{prefix}.sequence",
+                f"duplicate event sequence {evt.sequence}",
+                code="DUPLICATE_EVENT_SEQUENCE",
+            )
+        if evt.sequence != record.sequence:
+            raise DomainValidationError(
+                f"{prefix}.sequence",
+                (
+                    f"event sequence {evt.sequence} does not match expected contiguous "
+                    f"history sequence {record.sequence}"
+                ),
+                code="EVENT_SEQUENCE_MISMATCH",
+            )
+        seen_sequences.add(evt.sequence)
+
+        if evt.occurred_at != record.occurred_at:
+            raise DomainValidationError(
+                f"{prefix}.occurred_at",
+                (
+                    f"event timestamp {evt.occurred_at.isoformat()} does not match "
+                    f"history timestamp {record.occurred_at.isoformat()}"
+                ),
+                code="EVENT_TIMESTAMP_MISMATCH",
+            )
+
+        expected_type = _event_type_for_record(record)
+        if evt.event_type != expected_type:
+            raise DomainValidationError(
+                f"{prefix}.event_type",
+                f"expected event_type '{expected_type}', got '{evt.event_type}'",
+                code="EVENT_TYPE_MISMATCH",
+            )
+
+        payload = evt.payload
+        if payload.get("status") != record.to_status.value:
+            raise DomainValidationError(
+                f"{prefix}.payload.status",
+                (
+                    f"event payload status {payload.get('status')!r} does not match "
+                    f"history status '{record.to_status.value}'"
+                ),
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        if payload.get("execution_mode") != run.execution_mode.value:
+            raise DomainValidationError(
+                f"{prefix}.payload.execution_mode",
+                (
+                    f"event payload execution_mode {payload.get('execution_mode')!r} does not match "
+                    f"run execution_mode '{run.execution_mode.value}'"
+                ),
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if record.from_status is None:
+            if payload.get("from_status") is not None:
+                raise DomainValidationError(
+                    f"{prefix}.payload.from_status",
+                    "initial entry event must not carry non-null from_status",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+        elif payload.get("from_status") != record.from_status.value:
+            raise DomainValidationError(
+                f"{prefix}.payload.from_status",
+                (
+                    f"event payload from_status {payload.get('from_status')!r} does not match "
+                    f"history from_status '{record.from_status.value}'"
+                ),
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if record.verdict is None:
+            if payload.get("verdict") is not None:
+                raise DomainValidationError(
+                    f"{prefix}.payload.verdict",
+                    "non-terminal event must not carry a final verdict",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+        elif payload.get("verdict") != record.verdict.value:
+            raise DomainValidationError(
+                f"{prefix}.payload.verdict",
+                (
+                    f"event payload verdict {payload.get('verdict')!r} does not match "
+                    f"history verdict '{record.verdict.value}'"
+                ),
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if record.error_code is None:
+            if payload.get("error_code") is not None:
+                raise DomainValidationError(
+                    f"{prefix}.payload.error_code",
+                    "event payload carries error_code absent from history record",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+        elif payload.get("error_code") != record.error_code:
+            raise DomainValidationError(
+                f"{prefix}.payload.error_code",
+                (
+                    f"event payload error_code {payload.get('error_code')!r} does not match "
+                    f"history error_code '{record.error_code}'"
+                ),
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if not record.is_checkpoint and payload.get("checkpoint") is not None:
+            raise DomainValidationError(
+                f"{prefix}.payload.checkpoint",
+                "verified history event must not be marked as checkpoint",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if "reason" in payload and payload["reason"] != record.reason:
+            raise DomainValidationError(
+                f"{prefix}.payload.reason",
+                "event payload reason does not match history record reason",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+
+        if "metadata" in payload:
+            payload_meta = _freeze_json_mapping(
+                payload["metadata"],
+                field=f"{prefix}.payload.metadata",
+            )
+            if payload_meta != record.metadata:
+                raise DomainValidationError(
+                    f"{prefix}.payload.metadata",
+                    "event payload metadata does not match history record metadata",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+
+        validated.append(evt)
+
+    return validated
 
 
 def _verdict_to_terminal_status(verdict: TestVerdict) -> RunLifecycleStatus:
@@ -485,47 +929,76 @@ class RunStateMachine:
                     )
                 seen_planned_ids.add(planned.id)
 
-        self._run = run
-        self._plan = plan
-        self._summary: RunSummary | None = None
-        self._assertion_results: tuple[AssertionResult, ...] = ()
-
         if history is None:
-            initial_record = TransitionRecord(
-                sequence=1,
-                from_status=None,
-                to_status=run.status,
-                occurred_at=run.finished_at if run.finished_at is not None else run.started_at,
-                verdict=run.verdict,
-                reason="run reconstructed" if run.status is not RunLifecycleStatus.CREATED else "run created",
-                error_code=run.error_code,
-                metadata=MappingProxyType({"execution_mode": run.execution_mode.value}),
-            )
-            self._history: list[TransitionRecord] = [initial_record]
-        else:
-            if not history:
-                raise DomainValidationError("history", "transition history must not be empty")
-            self._history = list(history)
-            if self._history[-1].to_status is not run.status:
+            if events is not None:
                 raise DomainValidationError(
-                    "history",
-                    f"last history state '{self._history[-1].to_status.value}' does not match run status '{run.status.value}'",
+                    "events",
+                    "cannot validate or attach events without transition history",
+                    code="EVENTS_WITHOUT_HISTORY",
                 )
+            if run.status is RunLifecycleStatus.CREATED:
+                reconstruction_mode = ReconstructionMode.CREATED
+                validated_history = [
+                    TransitionRecord(
+                        sequence=1,
+                        from_status=None,
+                        to_status=RunLifecycleStatus.CREATED,
+                        occurred_at=run.started_at,
+                        verdict=None,
+                        reason="run created",
+                        error_code=run.error_code,
+                        metadata=MappingProxyType({"execution_mode": run.execution_mode.value}),
+                        is_checkpoint=False,
+                    )
+                ]
+            else:
+                reconstruction_mode = ReconstructionMode.SNAPSHOT_CHECKPOINT
+                validated_history = [
+                    TransitionRecord(
+                        sequence=1,
+                        from_status=None,
+                        to_status=run.status,
+                        occurred_at=run.finished_at if run.finished_at is not None else run.started_at,
+                        verdict=run.verdict,
+                        reason="reconstructed from persisted snapshot without transition history",
+                        error_code=run.error_code,
+                        metadata=MappingProxyType(
+                            {
+                                "execution_mode": run.execution_mode.value,
+                                "reconstruction_mode": ReconstructionMode.SNAPSHOT_CHECKPOINT.value,
+                                "checkpoint_only": True,
+                                "audit_trail_complete": False,
+                            }
+                        ),
+                        is_checkpoint=True,
+                    )
+                ]
+        else:
+            reconstruction_mode = ReconstructionMode.VERIFIED_HISTORY
+            validated_history = _validate_transition_history(history, run=run, plan=plan)
 
         if events is None:
-            first = self._history[0]
-            self._events: list[RunEvent] = [
+            validated_events = [
                 RunEvent(
-                    id=f"evt_{run.id}_{first.sequence:04d}",
+                    id=f"evt_{run.id}_{record.sequence:04d}",
                     run_id=run.id,
-                    sequence=first.sequence,
-                    occurred_at=first.occurred_at,
-                    event_type=_event_type_for_transition(first.from_status, first.to_status),
-                    payload=self._build_event_payload(first),
+                    sequence=record.sequence,
+                    occurred_at=record.occurred_at,
+                    event_type=_event_type_for_record(record),
+                    payload=_build_record_event_payload(record, execution_mode=run.execution_mode),
                 )
+                for record in validated_history
             ]
         else:
-            self._events = list(events)
+            validated_events = _validate_events(events, run=run, history=validated_history)
+
+        self._run = run
+        self._plan = plan
+        self._reconstruction_mode = reconstruction_mode
+        self._summary: RunSummary | None = None
+        self._assertion_results: tuple[AssertionResult, ...] = ()
+        self._history: list[TransitionRecord] = validated_history
+        self._events: list[RunEvent] = validated_events
 
     @classmethod
     def create(
@@ -606,22 +1079,16 @@ class RunStateMachine:
     def assertion_results(self) -> tuple[AssertionResult, ...]:
         return self._assertion_results
 
+    @property
+    def reconstruction_mode(self) -> ReconstructionMode:
+        return self._reconstruction_mode
+
+    @property
+    def has_complete_history(self) -> bool:
+        return self._reconstruction_mode is not ReconstructionMode.SNAPSHOT_CHECKPOINT
+
     def _build_event_payload(self, record: TransitionRecord) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "status": record.to_status.value,
-            "execution_mode": self._run.execution_mode.value,
-        }
-        if record.from_status is not None:
-            payload["from_status"] = record.from_status.value
-        if record.verdict is not None:
-            payload["verdict"] = record.verdict.value
-        if record.reason is not None:
-            payload["reason"] = record.reason
-        if record.error_code is not None:
-            payload["error_code"] = record.error_code
-        if record.metadata:
-            payload["metadata"] = dict(record.metadata)
-        return payload
+        return _build_record_event_payload(record, execution_mode=self._run.execution_mode)
 
     def transition(
         self,

@@ -1,0 +1,53 @@
+# Pack contents
+
+Total source artefacts: 49
+
+- `.github/ISSUE_TEMPLATE/bug.yml`
+- `.github/ISSUE_TEMPLATE/config.yml`
+- `.github/ISSUE_TEMPLATE/feature.yml`
+- `.github/PULL_REQUEST_TEMPLATE.md`
+- `.gitignore`
+- `00_START_HERE.md`
+- `ANTIGRAVITY_FIRST_MESSAGE.md`
+- `ANTIGRAVITY_MASTER_PROMPT.md`
+- `CHANGELOG.md`
+- `CODE_OF_CONDUCT.md`
+- `CONTRIBUTING.md`
+- `LICENSE`
+- `README.md`
+- `SECURITY.md`
+- `docs/ARCHITECTURE.md`
+- `docs/COMPONENT_DESIGN.md`
+- `docs/CONTRACT_SPEC.md`
+- `docs/DATA_MODEL.md`
+- `docs/EXECUTION_ENGINE.md`
+- `docs/GITHUB_WORKFLOW.md`
+- `docs/IMPLEMENTATION_BACKLOG.md`
+- `docs/IPC_PROTOCOL.md`
+- `docs/MVP_SCOPE.md`
+- `docs/OPEN_DECISIONS.md`
+- `docs/PRD.md`
+- `docs/PRODUCT_CHARTER.md`
+- `docs/QUALITY_GATES.md`
+- `docs/REFERENCES.md`
+- `docs/RELEASE_POLICY.md`
+- `docs/REPORT_SCHEMA.md`
+- `docs/RISK_REGISTER.md`
+- `docs/ROADMAP.md`
+- `docs/SUPPORT_MATRIX_TEMPLATE.md`
+- `docs/TEST_STRATEGY.md`
+- `docs/THREAT_MODEL.md`
+- `docs/USER_FLOWS.md`
+- `docs/WINDOWS_SANDBOX.md`
+- `docs/adr/ADR-001-technology-stack.md`
+- `docs/adr/ADR-002-windows-sandbox.md`
+- `docs/adr/ADR-003-rust-python-ipc.md`
+- `docs/adr/ADR-004-contract-first-verification.md`
+- `docs/adr/ADR-005-public-incremental-development.md`
+- `prompts/00_BOOTSTRAP_PUBLIC_REPO.md`
+- `prompts/01_M0_SAMPLE_TARGET.md`
+- `prompts/02_M1_CONTRACT_ENGINE.md`
+- `prompts/03_M2_SANDBOX_ADAPTER.md`
+- `prompts/04_M3_VERTICAL_SLICE.md`
+- `prompts/05_PR_REVIEW_AND_SESSION_REPORT.md`
+- `prompts/README.md`

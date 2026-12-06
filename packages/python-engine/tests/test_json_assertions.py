@@ -1,4 +1,4 @@
-"""Unit, security, boundary, and integration tests for the UP-017 JSON assertion adapter."""
+"""Unit, security, boundary, and integration tests for UP-017 and UP-018 JSON assertions."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from upgradeproof.assertions import (
     DEFAULT_MAX_JSON_BYTES,
     JSON_ASSERTION_TYPES,
     MAX_JSON_PATH_LENGTH,
+    MAX_RECORD_DIAGNOSTIC_EXAMPLES,
     AssertionAdapter,
     IndexSegment,
     JsonAssertionAdapter,
@@ -1394,7 +1395,6 @@ def test_malformed_parameters_return_error(tmp_path: Path) -> None:
         AssertionType.FILE_NOT_EXISTS,
         AssertionType.FILE_SHA256_EQUALS,
         AssertionType.FILE_SIZE_WITHIN,
-        AssertionType.JSON_RECORD_SET_PRESERVED,
         AssertionType.JSON_FIELD_TRANSFORMED,
         AssertionType.COMMAND_EXIT_CODE,
         AssertionType.PROCESS_LAUNCHES,
@@ -1408,6 +1408,7 @@ def test_unsupported_assertion_types_are_explicitly_rejected(
     staging.mkdir()
     adapter = JsonAssertionAdapter()
     assert isinstance(adapter, AssertionAdapter)
+    assert adapter.supports(AssertionType.JSON_RECORD_SET_PRESERVED) is True
     assert adapter.supports(unsupported_type) is False
 
     assertion = _planned("chk-other", unsupported_type, params={"input": "state/after.json"})
@@ -1530,11 +1531,21 @@ def test_integration_with_planner_all_json_assertions_and_run_summary(tmp_path: 
 
     staging = tmp_path / "staging"
     _write_json(
+        staging / "state" / "before.json",
+        {
+            "schema_version": 1,
+            "records": [{"id": f"r{i}", "title": f"Title {i}", "body": f"Body {i}"} for i in range(8)],
+        },
+    )
+    _write_json(
         staging / "state" / "after.json",
         {
             "schema_version": 2,
             "preferences": {"default_sort": "updated_at"},
-            "records": [{"id": f"r{i}"} for i in range(8)],
+            "records": [
+                {"id": f"r{i}", "title": f"Title {i}", "body": f"Body {i}", "word_count": 2}
+                for i in reversed(range(8))
+            ],
         },
     )
 
@@ -1546,8 +1557,8 @@ def test_integration_with_planner_all_json_assertions_and_run_summary(tmp_path: 
     assert all(r.status is AssertionStatus.PASS for r in results)
 
     summary = RunSummary.from_assertion_results(results)
-    assert summary.total_assertions == 3
-    assert summary.required_passed == 3
+    assert summary.total_assertions == 4
+    assert summary.required_passed == 4
     assert summary.required_failed == 0
     assert summary.required_blocked == 0
     assert summary.required_error == 0
@@ -1705,3 +1716,1047 @@ def test_integration_with_run_state_machine_fail_blocked_and_error(tmp_path: Pat
     assert fin_err.status is RunLifecycleStatus.INFRASTRUCTURE_ERROR
     assert fin_err.verdict is TestVerdict.ERROR
     assert sm_err.summary is not None and sm_err.summary.required_error == 1
+
+
+# ---------------------------------------------------------------------------
+# UP-018: JSON_RECORD_SET_PRESERVED
+# ---------------------------------------------------------------------------
+
+
+def _record_assertion(
+    assertion_id: str = "chk-records",
+    *,
+    required: bool = True,
+    input_path: str = "state/after.json",
+    baseline_path: str = "state/before.json",
+    collection_path: str = "$.records",
+    identity_key: Any = "id",
+    preserve_fields: Any = ("title", "body"),
+) -> PlannedAssertion:
+    return _planned(
+        assertion_id,
+        AssertionType.JSON_RECORD_SET_PRESERVED,
+        required=required,
+        params={
+            "input": input_path,
+            "baseline": baseline_path,
+            "record_collection_path": collection_path,
+            "identity_key": identity_key,
+            "preserve_fields": list(preserve_fields)
+            if isinstance(preserve_fields, tuple)
+            else preserve_fields,
+        },
+    )
+
+
+def test_record_set_preserved_pass_cases_and_no_file_modification(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+
+    # 1) Empty baseline and empty upgraded collection -> PASS.
+    _write_json(staging / "state" / "empty_before.json", {"records": []})
+    _write_json(staging / "state" / "empty_after.json", {"records": []})
+    res_empty = evaluate_json_assertion(
+        _record_assertion(
+            "chk-empty",
+            baseline_path="state/empty_before.json",
+            input_path="state/empty_after.json",
+        ),
+        staging,
+        "run_rec_empty",
+    )
+    assert res_empty.status is AssertionStatus.PASS
+    assert res_empty.observed["baseline_record_count"] == 0
+    assert res_empty.observed["input_record_count"] == 0
+    assert res_empty.observed["unique_identity_count"] == 0
+    assert AssertionResult.from_json(res_empty.to_json()) == res_empty
+
+    # 2) Reordered records, nested object key reordering, identity_key in preserve_fields,
+    #    null values preserved, non-preserved fields changed/added, mixed int/string IDs,
+    #    and root array collection ($).
+    before_records = [
+        {
+            "id": "rec_001",
+            "title": "First",
+            "body": "Hello",
+            "meta": {"a": 1, "b": {"x": True, "y": None}},
+            "tags": ["t1", "t2"],
+            "due_date": None,
+            "legacy_only": "v1",
+        },
+        {
+            "id": 42,
+            "title": "Numeric ID",
+            "body": "Keep",
+            "meta": {"k": [1, 2]},
+            "tags": [],
+            "due_date": "2026-12-01",
+        },
+        {
+            "id": 0,
+            "title": "Zero ID",
+            "body": "Zero",
+            "meta": {},
+            "tags": ["z"],
+            "due_date": None,
+        },
+        {
+            "id": "42",
+            "title": "String 42 ID",
+            "body": "Distinct from int 42",
+            "meta": {"n": 1.0},
+            "tags": ["s"],
+            "due_date": None,
+        },
+    ]
+    after_records = [
+        {
+            "id": "42",
+            "title": "String 42 ID",
+            "body": "Distinct from int 42",
+            "meta": {"n": 1},
+            "tags": ["s"],
+            "due_date": None,
+            "word_count": 4,
+        },
+        {
+            "id": 0,
+            "title": "Zero ID",
+            "body": "Zero",
+            "meta": {},
+            "tags": ["z"],
+            "due_date": None,
+        },
+        {
+            "id": "rec_001",
+            "title": "First",
+            "body": "Hello",
+            "meta": {"b": {"y": None, "x": True}, "a": 1},
+            "tags": ["t1", "t2"],
+            "due_date": None,
+            "word_count": 1,
+        },
+        {
+            "id": 42,
+            "title": "Numeric ID",
+            "body": "Keep",
+            "meta": {"k": [1, 2]},
+            "tags": [],
+            "due_date": "2026-12-01",
+        },
+    ]
+    before_bytes = _write_json(staging / "state" / "before.json", before_records)
+    after_bytes = _write_json(staging / "state" / "after.json", after_records)
+
+    res_pass = evaluate_json_assertion(
+        _record_assertion(
+            "chk-complex-pass",
+            required=False,
+            baseline_path="state\\before.json",
+            input_path="state/after.json",
+            collection_path="$",
+            identity_key="id",
+            preserve_fields=["id", "title", "body", "meta", "tags", "due_date"],
+        ),
+        staging,
+        "run_rec_pass",
+    )
+    assert res_pass.status is AssertionStatus.PASS
+    assert res_pass.required is False
+    assert res_pass.evidence_ids == ()
+    assert res_pass.expected == MappingProxyType(
+        {
+            "input": "state/after.json",
+            "baseline": "state/before.json",
+            "record_collection_path": "$",
+            "identity_key": "id",
+            "preserve_fields": ("id", "title", "body", "meta", "tags", "due_date"),
+        }
+    )
+    assert res_pass.observed["baseline_record_count"] == 4
+    assert res_pass.observed["input_record_count"] == 4
+    assert res_pass.observed["unique_identity_count"] == 4
+    assert res_pass.observed["missing_identity_count"] == 0
+    assert res_pass.observed["added_identity_count"] == 0
+    assert res_pass.observed["duplicate_identity_count"] == 0
+    assert res_pass.observed["missing_preserved_field_count"] == 0
+    assert res_pass.observed["preserved_field_mismatch_count"] == 0
+    assert AssertionResult.from_json(res_pass.to_json()) == res_pass
+
+    # Neither file is ever modified.
+    assert (staging / "state" / "before.json").read_bytes() == before_bytes
+    assert (staging / "state" / "after.json").read_bytes() == after_bytes
+
+
+def test_record_set_preserved_missing_added_and_duplicate_identities(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+
+    # 1) Deleted and added records.
+    _write_json(
+        staging / "state" / "b1.json",
+        {"records": [{"id": "r1", "title": "A"}, {"id": "r2", "title": "B"}]},
+    )
+    _write_json(
+        staging / "state" / "a1.json",
+        {"records": [{"id": "r1", "title": "A"}, {"id": "r3", "title": "C"}]},
+    )
+    res_diff = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b1.json",
+            input_path="state/a1.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_diff",
+    )
+    assert res_diff.status is AssertionStatus.FAIL
+    assert res_diff.observed["missing_identity_count"] == 1
+    assert res_diff.observed["added_identity_count"] == 1
+    assert res_diff.observed["missing_ids"][0]["identity_preview"] == '"r2"'
+    assert res_diff.observed["added_ids"][0]["identity_preview"] == '"r3"'
+    assert AssertionResult.from_json(res_diff.to_json()) == res_diff
+
+    # 2) Duplicate IDs in baseline (must not silently overwrite).
+    _write_json(
+        staging / "state" / "b_dup.json",
+        {
+            "records": [
+                {"id": "dup", "title": "WRONG_FIRST"},
+                {"id": "dup", "title": "Matches"},
+            ]
+        },
+    )
+    _write_json(
+        staging / "state" / "a_ok.json",
+        {"records": [{"id": "dup", "title": "Matches"}]},
+    )
+    res_b_dup = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_dup.json",
+            input_path="state/a_ok.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_b_dup",
+    )
+    assert res_b_dup.status is AssertionStatus.FAIL
+    assert res_b_dup.observed["baseline_duplicate_identity_count"] == 1
+    assert res_b_dup.observed["input_duplicate_identity_count"] == 0
+    assert res_b_dup.observed["duplicate_identity_count"] == 1
+    assert res_b_dup.observed["unique_identity_count"] == 0
+    assert res_b_dup.observed["duplicate_ids"][0]["side"] == "baseline"
+    assert res_b_dup.observed["duplicate_ids"][0]["occurrences"] == 2
+
+    # 3) Duplicate IDs in input.
+    _write_json(staging / "state" / "b_ok.json", {"records": [{"id": 7, "title": "Seven"}]})
+    _write_json(
+        staging / "state" / "a_dup.json",
+        {"records": [{"id": 7, "title": "Seven"}, {"id": 7, "title": "Seven"}]},
+    )
+    res_a_dup = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_ok.json",
+            input_path="state/a_dup.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_a_dup",
+    )
+    assert res_a_dup.status is AssertionStatus.FAIL
+    assert res_a_dup.observed["baseline_duplicate_identity_count"] == 0
+    assert res_a_dup.observed["input_duplicate_identity_count"] == 1
+    assert res_a_dup.observed["duplicate_ids"][0]["side"] == "input"
+
+    # 4) Duplicate IDs on both sides.
+    _write_json(
+        staging / "state" / "b_both_dup.json",
+        {"records": [{"id": "x", "title": "1"}, {"id": "x", "title": "2"}]},
+    )
+    _write_json(
+        staging / "state" / "a_both_dup.json",
+        {"records": [{"id": "x", "title": "1"}, {"id": "x", "title": "2"}]},
+    )
+    res_both_dup = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_both_dup.json",
+            input_path="state/a_both_dup.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_both_dup",
+    )
+    assert res_both_dup.status is AssertionStatus.FAIL
+    assert res_both_dup.observed["baseline_duplicate_identity_count"] == 1
+    assert res_both_dup.observed["input_duplicate_identity_count"] == 1
+    assert res_both_dup.observed["duplicate_identity_count"] == 2
+
+
+def test_record_set_preserved_identity_types_and_non_object_records(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+
+    # Non-object record in collection -> FAIL.
+    _write_json(staging / "state" / "b_nonobj.json", {"records": [{"id": "r1", "v": 1}, "bad"]})
+    _write_json(staging / "state" / "a_nonobj.json", {"records": [{"id": "r1", "v": 1}, None]})
+    res_nonobj = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_nonobj.json",
+            input_path="state/a_nonobj.json",
+            preserve_fields=["v"],
+        ),
+        staging,
+        "run_nonobj",
+    )
+    assert res_nonobj.status is AssertionStatus.FAIL
+    assert res_nonobj.observed["non_object_record_count"] == 2
+
+    # Invalid identity values: missing property, null, bool, empty string, float, array, object.
+    for idx, bad_rec in enumerate(
+        (
+            {"title": "no id"},
+            {"id": None, "title": "null id"},
+            {"id": True, "title": "bool true id"},
+            {"id": False, "title": "bool false id"},
+            {"id": "", "title": "empty str id"},
+            {"id": 1.0, "title": "float id"},
+            {"id": ["a"], "title": "array id"},
+            {"id": {"k": 1}, "title": "object id"},
+        )
+    ):
+        b_rel = f"state/bad_b_{idx}.json"
+        a_rel = f"state/bad_a_{idx}.json"
+        _write_json(staging / b_rel, {"records": [bad_rec]})
+        _write_json(staging / a_rel, {"records": [bad_rec]})
+        res_bad = evaluate_json_assertion(
+            _record_assertion(
+                f"chk-bad-id-{idx}",
+                baseline_path=b_rel,
+                input_path=a_rel,
+                preserve_fields=["title"],
+            ),
+            staging,
+            "run_bad_ids",
+        )
+        assert res_bad.status is AssertionStatus.FAIL
+        assert res_bad.observed["invalid_identity_count"] == 2
+
+    # Boolean 1 (True) must NOT match integer 1, and "42" must NOT match 42.
+    _write_json(staging / "state" / "b_bool_int.json", {"records": [{"id": 1, "v": "x"}]})
+    _write_json(staging / "state" / "a_bool_int.json", {"records": [{"id": True, "v": "x"}]})
+    res_bool_int = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_bool_int.json",
+            input_path="state/a_bool_int.json",
+            preserve_fields=["v"],
+        ),
+        staging,
+        "run_bool_int",
+    )
+    assert res_bool_int.status is AssertionStatus.FAIL
+    assert res_bool_int.observed["missing_identity_count"] == 1
+    assert res_bool_int.observed["invalid_identity_count"] == 1
+
+    _write_json(staging / "state" / "b_str_int.json", {"records": [{"id": 42, "v": "x"}]})
+    _write_json(staging / "state" / "a_str_int.json", {"records": [{"id": "42", "v": "x"}]})
+    res_str_int = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_str_int.json",
+            input_path="state/a_str_int.json",
+            preserve_fields=["v"],
+        ),
+        staging,
+        "run_str_int",
+    )
+    assert res_str_int.status is AssertionStatus.FAIL
+    assert res_str_int.observed["missing_identity_count"] == 1
+    assert res_str_int.observed["added_identity_count"] == 1
+
+
+def test_record_set_preserved_field_comparison_edge_cases(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+
+    cases = [
+        # Missing preserved field in input
+        ({"id": "r1", "title": "A"}, {"id": "r1"}, ["title"], 1, 0),
+        # Missing preserved field in baseline
+        ({"id": "r1"}, {"id": "r1", "title": "A"}, ["title"], 1, 0),
+        # Missing preserved field in both
+        ({"id": "r1"}, {"id": "r1"}, ["title"], 1, 0),
+        # Present null vs missing field
+        ({"id": "r1", "due": None}, {"id": "r1"}, ["due"], 1, 0),
+        ({"id": "r1"}, {"id": "r1", "due": None}, ["due"], 1, 0),
+        # Null changed to value, and value changed to null
+        ({"id": "r1", "due": None}, {"id": "r1", "due": "2026-12-06"}, ["due"], 0, 1),
+        ({"id": "r1", "due": "2026-12-06"}, {"id": "r1", "due": None}, ["due"], 0, 1),
+        # Array ordering differs
+        ({"id": "r1", "tags": ["a", "b"]}, {"id": "r1", "tags": ["b", "a"]}, ["tags"], 0, 1),
+        # Boolean vs numeric in preserved field
+        ({"id": "r1", "flag": True}, {"id": "r1", "flag": 1}, ["flag"], 0, 1),
+        ({"id": "r1", "flag": False}, {"id": "r1", "flag": 0}, ["flag"], 0, 1),
+        # Direct property lookup, not nested path ("meta.version" != meta["version"])
+        (
+            {"id": "r1", "meta": {"version": 1}, "meta.version": 1},
+            {"id": "r1", "meta": {"version": 1}},
+            ["meta.version"],
+            1,
+            0,
+        ),
+    ]
+    for idx, (b_rec, a_rec, fields, exp_missing, exp_changed) in enumerate(cases):
+        b_rel = f"state/fc_b_{idx}.json"
+        a_rel = f"state/fc_a_{idx}.json"
+        _write_json(staging / b_rel, {"records": [b_rec]})
+        _write_json(staging / a_rel, {"records": [a_rec]})
+        res = evaluate_json_assertion(
+            _record_assertion(
+                f"chk-fc-{idx}",
+                baseline_path=b_rel,
+                input_path=a_rel,
+                preserve_fields=fields,
+            ),
+            staging,
+            "run_fc",
+        )
+        assert res.status is AssertionStatus.FAIL
+        assert res.observed["missing_preserved_field_count"] == exp_missing
+        assert res.observed["preserved_field_mismatch_count"] == exp_changed
+
+
+def test_record_set_preserved_collection_resolution_and_missing_files(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    _write_json(staging / "state" / "ok.json", {"records": [{"id": "1", "title": "ok"}]})
+    _write_json(staging / "state" / "empty_doc.json", {})
+    _write_json(staging / "state" / "obj_col.json", {"records": {"1": {"title": "not-array"}}})
+    _write_json(
+        staging / "state" / "multi.json",
+        {"groups": [{"records": [{"id": "1", "title": "a"}]}, {"records": [{"id": "2", "title": "b"}]}]},
+    )
+    _write_json(
+        staging / "state" / "single_wc.json",
+        {"groups": [{"records": [{"id": "1", "title": "a"}]}]},
+    )
+    (staging / "state" / "dir_target").mkdir(parents=True, exist_ok=True)
+
+    # Missing baseline -> FAIL.
+    res_miss_b = evaluate_json_assertion(
+        _record_assertion(baseline_path="state/missing.json", input_path="state/ok.json", preserve_fields=["title"]),
+        staging,
+        "run_miss_b",
+    )
+    assert res_miss_b.status is AssertionStatus.FAIL
+    assert res_miss_b.observed["baseline_file"]["exists"] is False
+
+    # Missing input -> FAIL.
+    res_miss_i = evaluate_json_assertion(
+        _record_assertion(baseline_path="state/ok.json", input_path="state/missing.json", preserve_fields=["title"]),
+        staging,
+        "run_miss_i",
+    )
+    assert res_miss_i.status is AssertionStatus.FAIL
+    assert res_miss_i.observed["input_file"]["exists"] is False
+
+    # Directory instead of file -> FAIL.
+    res_dir = evaluate_json_assertion(
+        _record_assertion(baseline_path="state/ok.json", input_path="state/dir_target", preserve_fields=["title"]),
+        staging,
+        "run_dir",
+    )
+    assert res_dir.status is AssertionStatus.FAIL
+    assert res_dir.observed["input_file"]["object_type"] == "directory"
+
+    # Zero matches -> FAIL.
+    res_zero = evaluate_json_assertion(
+        _record_assertion(baseline_path="state/ok.json", input_path="state/empty_doc.json", preserve_fields=["title"]),
+        staging,
+        "run_zero",
+    )
+    assert res_zero.status is AssertionStatus.FAIL
+    assert res_zero.observed["input_match_count"] == 0
+
+    # Non-array collection -> FAIL.
+    res_non_arr = evaluate_json_assertion(
+        _record_assertion(baseline_path="state/ok.json", input_path="state/obj_col.json", preserve_fields=["title"]),
+        staging,
+        "run_non_arr",
+    )
+    assert res_non_arr.status is AssertionStatus.FAIL
+    assert res_non_arr.observed["input_collection_type"] == "object"
+
+    # Multiple resolved collections -> ERROR.
+    res_multi = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/single_wc.json",
+            input_path="state/multi.json",
+            collection_path="$.groups[*].records",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_multi",
+    )
+    assert res_multi.status is AssertionStatus.ERROR
+    assert res_multi.observed["error"] is True
+    assert res_multi.observed["error_type"] == "AmbiguousRecordCollection"
+    assert res_multi.observed["input_match_count"] == 2
+
+    # Single resolved wildcard collection -> PASS.
+    _write_json(
+        staging / "state" / "single_wc_2.json",
+        {"groups": [{"records": [{"id": "1", "title": "a"}]}]},
+    )
+    res_single_wc = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/single_wc.json",
+            input_path="state/single_wc_2.json",
+            collection_path="$.groups[*].records",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_wc_ok",
+    )
+    assert res_single_wc.status is AssertionStatus.PASS
+
+
+def test_record_set_preserved_invalid_parameters_and_identical_paths(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    _write_json(staging / "state" / "before.json", {"records": []})
+    _write_json(staging / "state" / "after.json", {"records": []})
+
+    bad_params_cases: list[dict[str, Any]] = [
+        # Missing / non-str baseline or input
+        {"input": "state/after.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": 123, "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["title"]},
+        # Identical normalized paths
+        {"input": "state/before.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["title"]},
+        {"input": "state/before.json", "baseline": "state\\before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["title"]},
+        # Missing / invalid record_collection_path
+        {"input": "state/after.json", "baseline": "state/before.json", "identity_key": "id", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": 9, "identity_key": "id", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$['records']", "identity_key": "id", "preserve_fields": ["title"]},
+        # Missing / invalid identity_key
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "   ", "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": 42, "preserve_fields": ["title"]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id\n", "preserve_fields": ["title"]},
+        # Missing / empty / non-array / invalid / duplicate preserve_fields
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id"},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": "title"},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": []},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": [""]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["  "]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": [123]},
+        {"input": "state/after.json", "baseline": "state/before.json", "record_collection_path": "$.records", "identity_key": "id", "preserve_fields": ["title", "title"]},
+    ]
+    if os.name == "nt":
+        bad_params_cases.append(
+            {
+                "input": "state/before.json",
+                "baseline": "state/Before.json",
+                "record_collection_path": "$.records",
+                "identity_key": "id",
+                "preserve_fields": ["title"],
+            }
+        )
+
+    for idx, params in enumerate(bad_params_cases):
+        res = evaluate_json_assertion(
+            _planned(f"chk-bad-{idx}", AssertionType.JSON_RECORD_SET_PRESERVED, params=params),
+            staging,
+            "run_bad_rec_params",
+        )
+        assert res.status is AssertionStatus.ERROR
+        assert res.observed["error"] is True
+        assert AssertionResult.from_json(res.to_json()) == res
+        _assert_no_host_leak(res, staging_root=staging)
+
+
+def test_record_set_preserved_security_malformed_size_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    staging = tmp_path / "StageRoot"
+    staging.mkdir()
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    outside_json = outside / "secret.json"
+    outside_json.write_text('{"records": []}', encoding="utf-8")
+
+    _write_json(staging / "state" / "ok.json", {"records": [{"id": "1", "title": "ok"}]})
+
+    # 1) Unsafe baseline & unsafe input paths -> BLOCKED without host-path leakage.
+    for role_kwargs in (
+        {"baseline_path": str(outside_json), "input_path": "state/ok.json"},
+        {"baseline_path": "state/ok.json", "input_path": str(outside_json)},
+        {"baseline_path": "../outside_secret/secret.json", "input_path": "state/ok.json"},
+        {"baseline_path": "state/ok.json", "input_path": "state/ok.json:Zone.Identifier"},
+    ):
+        res_unsafe = evaluate_json_assertion(
+            _record_assertion(preserve_fields=["title"], **role_kwargs),
+            staging,
+            "run_unsafe",
+        )
+        assert res_unsafe.status is AssertionStatus.BLOCKED
+        assert res_unsafe.observed["blocked"] is True
+        _assert_no_host_leak(
+            res_unsafe,
+            staging_root=staging,
+            extra_forbidden=(str(outside), str(outside_json), "outside_secret"),
+        )
+
+    # Host path in record_collection_path must never leak in ERROR.
+    res_jpath_leak = evaluate_json_assertion(
+        _record_assertion(collection_path=str(outside_json), preserve_fields=["title"]),
+        staging,
+        "run_jpath_leak",
+    )
+    assert res_jpath_leak.status is AssertionStatus.ERROR
+    _assert_no_host_leak(
+        res_jpath_leak,
+        staging_root=staging,
+        extra_forbidden=(str(outside), str(outside_json), "outside_secret"),
+    )
+
+    # 2) Malformed JSON / invalid UTF-8 in baseline and input -> ERROR (even if other file missing).
+    (staging / "state" / "malformed.json").write_bytes(b'{"records": [')
+    (staging / "state" / "bad_utf8.json").write_bytes(b"\xff\xfe{}")
+    for b_p, i_p in (
+        ("state/malformed.json", "state/ok.json"),
+        ("state/ok.json", "state/malformed.json"),
+        ("state/bad_utf8.json", "state/ok.json"),
+        ("state/ok.json", "state/bad_utf8.json"),
+        ("state/missing.json", "state/malformed.json"),
+    ):
+        res_parse = evaluate_json_assertion(
+            _record_assertion(baseline_path=b_p, input_path=i_p, preserve_fields=["title"]),
+            staging,
+            "run_parse_err",
+        )
+        assert res_parse.status is AssertionStatus.ERROR
+        assert res_parse.observed["error"] is True
+        _assert_no_host_leak(res_parse, staging_root=staging)
+
+    # 3) Size limit boundary and oversized baseline or input -> BLOCKED.
+    exact_bytes = _write_json(staging / "state" / "exact.json", {"records": []})
+    _write_json(staging / "state" / "exact_b.json", {"records": []})
+    assert (
+        JsonAssertionAdapter(max_json_bytes=len(exact_bytes))
+        .evaluate(
+            _record_assertion(
+                baseline_path="state/exact_b.json",
+                input_path="state/exact.json",
+                preserve_fields=["title"],
+            ),
+            staging,
+            "run_exact",
+        )
+        .status
+        is AssertionStatus.PASS
+    )
+    _write_json(staging / "state" / "oversized.json", {"records": [{"id": "1", "title": "x" * 100}]})
+    for b_p, i_p, exp_role in (
+        ("state/oversized.json", "state/ok.json", "baseline"),
+        ("state/ok.json", "state/oversized.json", "input"),
+        ("state/missing.json", "state/oversized.json", "input"),
+    ):
+        res_size = JsonAssertionAdapter(max_json_bytes=50, read_chunk_size=16).evaluate(
+            _record_assertion(baseline_path=b_p, input_path=i_p, preserve_fields=["title"]),
+            staging,
+            "run_size",
+        )
+        assert res_size.status is AssertionStatus.BLOCKED
+        assert res_size.observed["reason_code"] == "JSON_SIZE_LIMIT_EXCEEDED"
+        assert res_size.observed["role"] == exp_role
+        _assert_no_host_leak(res_size, staging_root=staging)
+
+    # 4) Windows NTFS junction in baseline or input -> BLOCKED.
+    if os.name == "nt":
+        import _winapi
+
+        junction = staging / "linked_dir"
+        _winapi.CreateJunction(str(outside), str(junction))
+        for b_p, i_p in (
+            ("linked_dir/secret.json", "state/ok.json"),
+            ("state/ok.json", "linked_dir/secret.json"),
+        ):
+            res_junc = evaluate_json_assertion(
+                _record_assertion(baseline_path=b_p, input_path=i_p, preserve_fields=["title"]),
+                staging,
+                "run_junc_rec",
+            )
+            assert res_junc.status is AssertionStatus.BLOCKED
+            assert res_junc.observed["reason_code"] == "SYMLINK_OR_REPARSE_POINT"
+            _assert_no_host_leak(
+                res_junc,
+                staging_root=staging,
+                extra_forbidden=(str(outside), "outside_secret"),
+            )
+
+    # 5) Simulated symlink/reparse escape on baseline and input -> BLOCKED cross-platform.
+    target_after = staging / "state" / "after_sym.json"
+    _write_json(target_after, {"records": []})
+    real_lstat = os.lstat
+
+    class FakeSymlinkStat:
+        st_mode = stat.S_IFLNK | 0o777
+        st_size = 0
+        st_file_attributes = 0
+
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: FakeSymlinkStat() if Path(p) == target_after else real_lstat(p),
+    )
+    res_sim_sym = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/ok.json",
+            input_path="state/after_sym.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_sim_sym_rec",
+    )
+    assert res_sim_sym.status is AssertionStatus.BLOCKED
+    assert res_sim_sym.observed["reason_code"] == "SYMLINK_OR_REPARSE_POINT"
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    # 6) Unexpected OS failure -> ERROR without host-path leak.
+    real_open = Path.open
+
+    def fail_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == target_after:
+            raise PermissionError(13, f"Access denied to {self}")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    res_os_err = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/ok.json",
+            input_path="state/after_sym.json",
+            preserve_fields=["title"],
+        ),
+        staging,
+        "run_os_err",
+    )
+    assert res_os_err.status is AssertionStatus.ERROR
+    assert res_os_err.observed["error_type"] == "PermissionError"
+    _assert_no_host_leak(res_os_err, staging_root=staging)
+
+
+def test_record_set_preserved_real_symlinks_when_supported(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.json"
+    outside_file.write_text('{"records": []}', encoding="utf-8")
+    _write_json(staging / "ok.json", {"records": []})
+
+    link_path = staging / "sym.json"
+    try:
+        link_path.symlink_to(outside_file)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symlink creation requires elevated/developer privilege on this host: {exc}")
+
+    for b_p, i_p in (("sym.json", "ok.json"), ("ok.json", "sym.json")):
+        res = evaluate_json_assertion(
+            _record_assertion(baseline_path=b_p, input_path=i_p, preserve_fields=["title"]),
+            staging,
+            "run_real_sym",
+        )
+        assert res.status is AssertionStatus.BLOCKED
+        assert res.observed["reason_code"] == "SYMLINK_OR_REPARSE_POINT"
+
+
+def test_record_set_preserved_bounded_diagnostics_and_determinism(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+
+    huge_str = "x\n\x00" + "z" * 2000
+    huge_int = (1 << 300) + 7
+
+    baseline_records: list[Any] = [
+        # 10 missing records (including huge string & >256-bit int IDs)
+        {"id": f"miss_{i:02d}", "title": f"M{i}", "body": "b"}
+        for i in range(8)
+    ] + [
+        {"id": huge_str, "title": "huge_str", "body": "b"},
+        {"id": huge_int, "title": "huge_int", "body": "b"},
+        # 6 duplicate IDs in baseline
+        *[item for i in range(6) for item in ({"id": f"bdup_{i}", "title": "1", "body": "b"}, {"id": f"bdup_{i}", "title": "2", "body": "b"})],
+        # 8 changed fields
+        *[{"id": f"chg_{i:02d}", "title": f"old_{i}", "body": huge_str} for i in range(8)],
+        # 8 missing fields
+        *[{"id": f"mf_{i:02d}", "title": f"t_{i}"} for i in range(8)],
+    ]
+    input_records: list[Any] = [
+        # 10 added records
+        *[{"id": f"add_{i:02d}", "title": f"A{i}", "body": "b"} for i in range(10)],
+        # Keep duplicate IDs present once in input so they test duplicate diagnostics cleanly
+        *[{"id": f"bdup_{i}", "title": "1", "body": "b"} for i in range(6)],
+        # 8 changed fields
+        *[{"id": f"chg_{i:02d}", "title": f"new_{i}", "body": "short"} for i in range(8)],
+        # 8 missing fields
+        *[{"id": f"mf_{i:02d}", "title": f"t_{i}", "body": "added"} for i in range(8)],
+    ]
+
+    _write_json(staging / "state" / "b_large.json", {"records": baseline_records})
+    _write_json(staging / "state" / "a_large.json", {"records": input_records})
+
+    assertion = _record_assertion(
+        baseline_path="state/b_large.json",
+        input_path="state/a_large.json",
+        preserve_fields=["title", "body"],
+    )
+    res_1 = evaluate_json_assertion(assertion, staging, "run_large_diag")
+    assert res_1.status is AssertionStatus.FAIL
+
+    obs = res_1.observed
+    assert obs["missing_identity_count"] == 10
+    assert obs["added_identity_count"] == 10
+    assert obs["duplicate_identity_count"] == 6
+    assert obs["preserved_field_mismatch_count"] == 16
+    assert obs["missing_preserved_field_count"] == 8
+
+    assert len(obs["missing_ids"]) == MAX_RECORD_DIAGNOSTIC_EXAMPLES
+    assert len(obs["added_ids"]) == MAX_RECORD_DIAGNOSTIC_EXAMPLES
+    assert len(obs["duplicate_ids"]) == MAX_RECORD_DIAGNOSTIC_EXAMPLES
+    assert len(obs["changed_fields"]) == MAX_RECORD_DIAGNOSTIC_EXAMPLES
+    assert len(obs["missing_fields"]) == MAX_RECORD_DIAGNOSTIC_EXAMPLES
+    assert obs["missing_ids_truncated"] is True
+    assert obs["added_ids_truncated"] is True
+    assert obs["duplicate_ids_truncated"] is True
+    assert obs["changed_fields_truncated"] is True
+    assert obs["missing_fields_truncated"] is True
+
+    serialized = res_1.to_json()
+    assert len(serialized) < 8192
+    assert AssertionResult.from_json(serialized) == res_1
+
+    # Same inputs produce byte-for-byte identical AssertionResult.
+    res_repeat = evaluate_json_assertion(assertion, staging, "run_large_diag")
+    assert res_repeat == res_1
+
+    # Reordered records preserve deterministic identity sorting and field diagnostics.
+    _write_json(staging / "state" / "b_large_rev.json", {"records": list(reversed(baseline_records))})
+    _write_json(staging / "state" / "a_large_rev.json", {"records": list(reversed(input_records))})
+    res_2 = evaluate_json_assertion(
+        _record_assertion(
+            baseline_path="state/b_large_rev.json",
+            input_path="state/a_large_rev.json",
+            preserve_fields=["title", "body"],
+        ),
+        staging,
+        "run_large_diag",
+    )
+    assert res_2.id == res_1.id
+    assert [
+        (e["identity_type"], e["identity_preview"]) for e in res_2.observed["missing_ids"]
+    ] == [(e["identity_type"], e["identity_preview"]) for e in res_1.observed["missing_ids"]]
+    assert [
+        (e["identity_type"], e["identity_preview"]) for e in res_2.observed["added_ids"]
+    ] == [(e["identity_type"], e["identity_preview"]) for e in res_1.observed["added_ids"]]
+    assert [
+        (e["side"], e["identity_type"], e["identity_preview"])
+        for e in res_2.observed["duplicate_ids"]
+    ] == [
+        (e["side"], e["identity_type"], e["identity_preview"])
+        for e in res_1.observed["duplicate_ids"]
+    ]
+    assert res_2.observed["changed_fields"] == res_1.observed["changed_fields"]
+    assert res_2.observed["missing_fields"] == res_1.observed["missing_fields"]
+
+    # Deterministic IDs bounded <= 64 chars and distinct across run_id / assertion_id.
+    res_max = evaluate_json_assertion(
+        _record_assertion(
+            "a" * 64,
+            baseline_path="state/b_large.json",
+            input_path="state/a_large.json",
+            preserve_fields=["title", "body"],
+        ),
+        staging,
+        "r" * 64,
+    )
+    res_other_run = evaluate_json_assertion(
+        _record_assertion(
+            "a" * 64,
+            baseline_path="state/b_large.json",
+            input_path="state/a_large.json",
+            preserve_fields=["title", "body"],
+        ),
+        staging,
+        "q" * 64,
+    )
+    res_other_assertion = evaluate_json_assertion(
+        _record_assertion(
+            "b" * 64,
+            baseline_path="state/b_large.json",
+            input_path="state/a_large.json",
+            preserve_fields=["title", "body"],
+        ),
+        staging,
+        "r" * 64,
+    )
+    assert len(res_max.id) <= 64
+    assert res_max.id != res_other_run.id
+    assert res_max.id != res_other_assertion.id
+
+
+def test_record_set_preserved_planner_summary_and_run_state_machine_integration(
+    tmp_path: Path,
+) -> None:
+    base_contract = json.loads(
+        (CONTRACTS_DIR / "fixtures" / "valid" / "minimal-three-steps.json").read_text(encoding="utf-8")
+    )
+    base_contract["assertions"] = [
+        {
+            "id": "rec-pres",
+            "type": "json_record_set_preserved",
+            "required": True,
+            "input": "state/after.json",
+            "baseline": "state/before.json",
+            "record_collection_path": "$.records",
+            "identity_key": "id",
+            "preserve_fields": ["title", "body"],
+        }
+    ]
+    loaded = load_contract_json(json.dumps(base_contract))
+    t0 = datetime(2026, 12, 6, 10, 0, 0, tzinfo=timezone.utc)
+
+    def _run_case(
+        run_id: str,
+        adapter: JsonAssertionAdapter,
+        staging_dir: Path,
+    ) -> tuple[TestRun, RunStateMachine]:
+        plan = build_execution_plan(loaded, run_id=run_id)
+        planned = plan.assertions[0]
+        assert planned.type is AssertionType.JSON_RECORD_SET_PRESERVED
+        assert planned.referenced_paths == ("state/after.json", "state/before.json")
+        assert PlanPhaseName.INSTALL_PREVIOUS in planned.depends_on_phases
+        assert PlanPhaseName.INSTALL_TARGET in planned.depends_on_phases
+        assert PlanPhaseName.VERIFY_POST_UPGRADE in planned.depends_on_phases
+
+        results = [adapter.evaluate(a, staging_dir, plan.run_id) for a in plan.assertions]
+        run = TestRun.create_initial(
+            id=plan.run_id,
+            project_id="proj_minimal",
+            contract_snapshot_id="cnt_1",
+            from_release_id="rel_1",
+            to_release_id="rel_2",
+            execution_mode=ExecutionMode.SANDBOX,
+            started_at=t0,
+        )
+        sm = RunStateMachine(run, plan=plan)
+        for idx, status in enumerate(
+            (
+                RunLifecycleStatus.VALIDATING,
+                RunLifecycleStatus.STAGING,
+                RunLifecycleStatus.STARTING_SANDBOX,
+                RunLifecycleStatus.GUEST_BOOTSTRAP,
+                RunLifecycleStatus.INSTALLING_BASELINE,
+                RunLifecycleStatus.UPGRADING,
+                RunLifecycleStatus.VERIFYING,
+                RunLifecycleStatus.COLLECTING_EVIDENCE,
+            ),
+            start=1,
+        ):
+            sm.transition(status, occurred_at=t0 + timedelta(seconds=idx))
+        finalized = sm.complete_with_assertions(results, occurred_at=t0 + timedelta(seconds=20))
+        return finalized, sm
+
+    # 1) PASS -> PASSED / PASS.
+    s_pass = tmp_path / "s_pass"
+    _write_json(s_pass / "state" / "before.json", {"records": [{"id": "1", "title": "A", "body": "B"}]})
+    _write_json(s_pass / "state" / "after.json", {"records": [{"id": "1", "title": "A", "body": "B", "extra": 9}]})
+    fin_pass, sm_pass = _run_case("run_rec_sm_pass", JsonAssertionAdapter(), s_pass)
+    assert fin_pass.status is RunLifecycleStatus.PASSED
+    assert fin_pass.verdict is TestVerdict.PASS
+    assert sm_pass.summary is not None and sm_pass.summary.required_passed == 1
+
+    # 2) FAIL -> FAILED / FAIL.
+    s_fail = tmp_path / "s_fail"
+    _write_json(s_fail / "state" / "before.json", {"records": [{"id": "1", "title": "A", "body": "B"}]})
+    _write_json(s_fail / "state" / "after.json", {"records": [{"id": "1", "title": "A", "body": "CHANGED"}]})
+    fin_fail, sm_fail = _run_case("run_rec_sm_fail", JsonAssertionAdapter(), s_fail)
+    assert fin_fail.status is RunLifecycleStatus.FAILED
+    assert fin_fail.verdict is TestVerdict.FAIL
+    assert sm_fail.summary is not None and sm_fail.summary.required_failed == 1
+
+    # 3) BLOCKED -> BLOCKED / BLOCKED.
+    s_blk = tmp_path / "s_blk"
+    _write_json(s_blk / "state" / "before.json", {"records": [{"id": "1", "title": "A", "body": "B"}]})
+    _write_json(s_blk / "state" / "after.json", {"records": [{"id": "1", "title": "A", "body": "B" * 100}]})
+    fin_blk, sm_blk = _run_case("run_rec_sm_blk", JsonAssertionAdapter(max_json_bytes=60), s_blk)
+    assert fin_blk.status is RunLifecycleStatus.BLOCKED
+    assert fin_blk.verdict is TestVerdict.BLOCKED
+    assert sm_blk.summary is not None and sm_blk.summary.required_blocked == 1
+
+    # 4) ERROR -> INFRASTRUCTURE_ERROR / ERROR.
+    s_err = tmp_path / "s_err"
+    _write_json(s_err / "state" / "before.json", {"records": [{"id": "1", "title": "A", "body": "B"}]})
+    (s_err / "state" / "after.json").write_bytes(b'{"records": [')
+    fin_err, sm_err = _run_case("run_rec_sm_err", JsonAssertionAdapter(), s_err)
+    assert fin_err.status is RunLifecycleStatus.INFRASTRUCTURE_ERROR
+    assert fin_err.verdict is TestVerdict.ERROR
+    assert sm_err.summary is not None and sm_err.summary.required_error == 1
+
+    # 5) Optional json_record_set_preserved FAIL with required PASS -> PASSED / PASS.
+    opt_contract = json.loads(
+        (CONTRACTS_DIR / "fixtures" / "valid" / "minimal-three-steps.json").read_text(encoding="utf-8")
+    )
+    opt_contract["assertions"] = [
+        {
+            "id": "rec-req",
+            "type": "json_record_set_preserved",
+            "required": True,
+            "input": "state/after.json",
+            "baseline": "state/before.json",
+            "record_collection_path": "$.records",
+            "identity_key": "id",
+            "preserve_fields": ["title"],
+        },
+        {
+            "id": "rec-opt",
+            "type": "json_record_set_preserved",
+            "required": False,
+            "input": "state/after.json",
+            "baseline": "state/before.json",
+            "record_collection_path": "$.records",
+            "identity_key": "id",
+            "preserve_fields": ["body"],
+        },
+    ]
+    opt_plan = build_execution_plan(load_contract_json(json.dumps(opt_contract)), run_id="run_rec_opt")
+    s_opt = tmp_path / "s_opt"
+    _write_json(s_opt / "state" / "before.json", {"records": [{"id": "1", "title": "A", "body": "B"}]})
+    _write_json(s_opt / "state" / "after.json", {"records": [{"id": "1", "title": "A", "body": "CHANGED"}]})
+    opt_results = [evaluate_json_assertion(a, s_opt, opt_plan.run_id) for a in opt_plan.assertions]
+    assert [r.status for r in opt_results] == [AssertionStatus.PASS, AssertionStatus.FAIL]
+    assert [r.required for r in opt_results] == [True, False]
+
+    opt_run = TestRun.create_initial(
+        id=opt_plan.run_id,
+        project_id="proj_minimal",
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_1",
+        to_release_id="rel_2",
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=t0,
+    )
+    sm_opt = RunStateMachine(opt_run, plan=opt_plan)
+    for idx, status in enumerate(
+        (
+            RunLifecycleStatus.VALIDATING,
+            RunLifecycleStatus.STAGING,
+            RunLifecycleStatus.STARTING_SANDBOX,
+            RunLifecycleStatus.GUEST_BOOTSTRAP,
+            RunLifecycleStatus.INSTALLING_BASELINE,
+            RunLifecycleStatus.UPGRADING,
+            RunLifecycleStatus.VERIFYING,
+            RunLifecycleStatus.COLLECTING_EVIDENCE,
+        ),
+        start=1,
+    ):
+        sm_opt.transition(status, occurred_at=t0 + timedelta(seconds=idx))
+    fin_opt = sm_opt.complete_with_assertions(opt_results, occurred_at=t0 + timedelta(seconds=20))
+    assert fin_opt.status is RunLifecycleStatus.PASSED
+    assert fin_opt.verdict is TestVerdict.PASS
+    assert sm_opt.summary is not None
+    assert sm_opt.summary.required_passed == 1
+    assert sm_opt.summary.optional_failed == 1

@@ -28,9 +28,16 @@ When `v2.0.0` starts against an existing `schema_version: 1` `state.json`:
 
 ## Workspace crates
 
-- `crates/sample-notes-core`: pure domain models (`StateV1`, `StateV2`), atomic JSON persistence (`store.rs`), fixed-seed synthetic fixture generator (`fixtures.rs`), v1→v2 migration + test-only fault injection (`migration.rs`), and deterministic verifier (`verifier.rs`).
+- `crates/sample-notes-core`: pure domain models (`StateV1`, `StateV2`), atomic JSON persistence & backup restoration (`store.rs`), fixed-seed synthetic fixture generator (`fixtures.rs`), v1→v2 migration + test-only fault injection (`migration.rs`), and deterministic verifier (`verifier.rs`).
 - `crates/sample-notes-cli`: CLI helper for seeding fixtures (`seed`), migrating (`migrate`), verifying (`verify`), and test-only broken migrations (`broken-migrate`, compiled only when `--features test-broken-migration` is explicitly enabled).
 - `src-tauri`: minimal Tauri 2 shell supporting `--state-dir <dir>` and `--headless-init` for deterministic automated guest initialization/migration.
+
+## Crash-safe persistence & backup restoration guarantees (`store.rs`)
+
+- **Normal writes (`write_json_file_atomic`):** serialize pretty JSON and flush (`sync_all()`) to a unique same-directory staging file (`<file>.stage.<pid>.<seq>.tmp`), stage and flush any existing target into `<file>.bak`, replace the target via single-call OS rename (`fs::rename`) without deleting the target beforehand, and delete `<file>.bak` only after replacement succeeds.
+- **Dedicated backup restoration (`recover_backup_if_needed`):** when the primary file is missing or syntactically corrupted (non-UTF-8 or invalid JSON) and `<file>.bak` parses and validates as schema v1 or v2 state, reads and validates `<file>.bak`, writes and flushes (`sync_all()`) the validated backup contents to a unique same-directory staging file (`<file>.restore.<pid>.<seq>.tmp`), replaces the missing or corrupted primary directly **without** rotating the corrupted primary over `<file>.bak`, re-reads and verifies the restored primary on disk, and deletes `<file>.bak` only after verification succeeds. Any failure during backup validation, staging write/flush, replacement, or verification leaves `<file>.bak` preserved intact.
+- **Wrong schema versions & stale backups:** if the primary file contains syntactically valid JSON with an unsupported `schema_version`, recovery does not overwrite it from `<file>.bak` and leaves `<file>.bak` untouched so loads report `UnsupportedSchemaVersion`. Stale `<file>.bak` files are removed only when the primary validates cleanly (or after verified restoration).
+- **Durability boundary:** user-space `sync_all()` + OS rename eliminates the delete-before-rename and recovery-backup-clobber windows; it does not prove full hardware power-loss durability across un-flushed disk write caches or directory metadata syncs unsupported on Windows.
 
 ## Deterministic tests and CLI checks
 

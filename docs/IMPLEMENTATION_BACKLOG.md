@@ -33,7 +33,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 ## M2 — Host / Sandbox
 - **UP-022 Preflight model (`DONE`, `#44`):** pure immutable preflight readiness model (`upgradeproof.preflight`) with `READY` / `DEGRADED` / `BLOCKED` aggregation, `AVAILABLE` / `UNAVAILABLE` / `UNKNOWN` capability states, required vs. optional semantics, strict validation/bounds, and round-trip serialization (non-detecting; host probes remain `UP-023`).
 - **UP-023 Sandbox preflight (`DONE`, `#46`):** read-only Windows host detection (`upgradeproof.preflight.windows`: `WindowsPreflightDetector` / `inspect_windows_preflight()`) checking Windows 11 support policy, normalized editions, native architecture (`AMD64` / `22H2+` `ARM64`), `Containers-DisposableClientVM`, CPU/firmware/hypervisor virtualization distinctions, and memory/CPU/disk thresholds without directory creation, feature mutation, or Sandbox startup.
-- **UP-024 Staging manager:** per-run input / output folders; canonical paths / cleanup tests.
+- **UP-024 Staging manager (`IN PROGRESS`, `#48`):** standalone Rust host crate `upgradeproof-host` (`packages/host/`) provisioning canonical per-run `<app-data-root>/UpgradeProof/runs/<run-id>/` (`input/artifacts/`, `input/scripts/`, empty `output/`), strict run ID/root/reparse validation, root-identity checks, confined path resolution, and quiescent-only non-following cleanup.
 - **UP-025 WSB generator:** network disabled, clipboard / audio / video disabled, minimal mappings.
 - **UP-026 Guest bootstrap:** verify manifest / hashes, bounded result.
 - **UP-027 Sandbox lifecycle adapter:** start / wait / cancel / cleanup; actual supported-host tests.

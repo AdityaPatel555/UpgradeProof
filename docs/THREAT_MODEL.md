@@ -21,9 +21,9 @@ Scope: UpgradeProof host, Python engine, Sandbox guest, contracts, installers, g
 | Threat | Required mitigation |
 |---|---|
 | Installer runs on host | Architectural prohibition; host starts Sandbox only; tests prove no fallback |
-| Host directory exposure | Minimal per-run mappings; read-only input; one isolated output mapping |
+| Host directory exposure | Minimal per-run mappings; read-only input; one isolated output mapping; `UP-024` `StagingManager` rejects UNC/device/reparse roots, tracks root identity, and confines cleanup strictly to a quiescent run directory |
 | Network exfiltration | Guest networking disabled by default |
-| Path traversal | Canonical path resolution; reject `..`, UNC, device, ADS, absolute paths and reparse escapes |
+| Path traversal | Canonical path resolution in Python (`UP-012`) and Rust (`UP-024`); reject `..`, UNC, device, ADS, absolute paths, reserved device names, and reparse escapes |
 | Command injection | Structured argv; no arbitrary shell string; commands execute in guest only |
 | Malformed contract | Strict schema, bounds and unknown-type rejection |
 | Resource exhaustion | Timeouts, log / file / artifact quotas and guest memory cap where enforceable |
@@ -54,4 +54,4 @@ Scope: UpgradeProof host, Python engine, Sandbox guest, contracts, installers, g
 - Sandbox unavailable → BLOCKED; fake adapter only SIMULATED.
 
 ## Residual risks
-Windows kernel / hypervisor, Sandbox integration and application-specific vulnerabilities remain in the trusted computing base. Never market Sandbox as perfect malware containment. In addition, current host path-confinement helpers (`resolve_confined_path()`) perform pre-open filesystem checks rather than race-free handle-pinned traversal, so file assertions must run only against a quiescent, host-controlled staging root after guest writes stop (tracked for `UP-024` / `UP-028`).
+Windows kernel / hypervisor, Sandbox integration and application-specific vulnerabilities remain in the trusted computing base. Never market Sandbox as perfect malware containment. In addition, current host path-confinement helpers (`resolve_confined_path()` in Python and `upgradeproof-host`) perform pre-open component checks rather than race-free handle-pinned traversal, and `GuestQuiescenceState` in `UP-024` relies on the host lifecycle controller (`UP-027`) to confirm Sandbox termination rather than acting as an OS-level lock; therefore staging inspection (`UP-028`) and cleanup (`UP-024`) must run only against a quiescent, host-controlled staging root after guest writes stop.

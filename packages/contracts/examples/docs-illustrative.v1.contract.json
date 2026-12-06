@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "sample-notes",
+    "name": "Sample Notes",
+    "application_id": "com.example.samplenotes"
+  },
+  "platform": {
+    "os": "windows",
+    "architecture": "x64"
+  },
+  "upgrade": {
+    "from": {
+      "version": "1.0.0",
+      "artifact": "artifacts/sample-1.0.0-setup.exe",
+      "adapter": "tauri-nsis"
+    },
+    "to": {
+      "version": "2.0.0",
+      "artifact": "artifacts/sample-2.0.0-setup.exe",
+      "adapter": "tauri-nsis"
+    }
+  },
+  "guest": {
+    "network": "disabled",
+    "timeout_seconds": 1800,
+    "memory_mb": 4096
+  },
+  "steps": {
+    "install_previous": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/install-previous.ps1"],
+      "timeout_seconds": 300,
+      "expected_exit_codes": [0]
+    },
+    "seed_fixtures": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/seed-fixtures.ps1"],
+      "timeout_seconds": 180,
+      "expected_exit_codes": [0]
+    },
+    "capture_baseline": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/capture-state.ps1", "-Phase", "before"],
+      "timeout_seconds": 120,
+      "expected_exit_codes": [0]
+    },
+    "upgrade": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/install-target.ps1"],
+      "timeout_seconds": 600,
+      "expected_exit_codes": [0, 3010]
+    },
+    "verify": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/verify-state.ps1"],
+      "timeout_seconds": 180,
+      "expected_exit_codes": [0]
+    }
+  },
+  "assertions": [
+    {
+      "id": "records-preserved",
+      "type": "json_record_set_preserved",
+      "required": true,
+      "input": "state/after.json",
+      "baseline": "state/before.json",
+      "record_collection_path": "$.records",
+      "identity_key": "id",
+      "preserve_fields": ["title", "body", "created_at"]
+    },
+    {
+      "id": "schema-version-updated",
+      "type": "json_path_equals",
+      "required": true,
+      "input": "state/after.json",
+      "json_path": "$.schema_version",
+      "expected": 2
+    }
+  ]
+}

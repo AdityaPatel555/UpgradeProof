@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "unknown-field",
+    "name": "Unknown Field",
+    "application_id": "com.example.unknown"
+  },
+  "platform": { "os": "windows", "architecture": "x64" },
+  "upgrade": {
+    "from": { "version": "1.0.0", "artifact": "artifacts/v1.exe", "adapter": "tauri-nsis" },
+    "to": { "version": "2.0.0", "artifact": "artifacts/v2.exe", "adapter": "tauri-nsis" }
+  },
+  "guest": { "network": "disabled", "timeout_seconds": 600, "memory_mb": 2048 },
+  "host_mappings": ["C:\\Users"],
+  "steps": {
+    "install_previous": { "executable": "artifacts/v1.exe", "args": ["/S"], "timeout_seconds": 60, "expected_exit_codes": [0] },
+    "upgrade": { "executable": "artifacts/v2.exe", "args": ["/S"], "timeout_seconds": 60, "expected_exit_codes": [0] },
+    "verify": { "executable": "scripts/verify.ps1", "args": [], "timeout_seconds": 60, "expected_exit_codes": [0] }
+  },
+  "assertions": [
+    { "id": "chk-1", "type": "file_exists", "required": true, "path": "state/after.json" }
+  ]
+}

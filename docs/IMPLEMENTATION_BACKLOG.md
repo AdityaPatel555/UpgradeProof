@@ -14,7 +14,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-009 Manual upgrade proof (`BLOCKED`, `#9`):** execute on disposable test machine / Sandbox; document before / after and broken case (blocked on current host: Windows Sandbox unavailable).
 
 ## M1 — Contract and engine
-- **UP-010 Contract JSON Schema v1:** valid and invalid fixtures.
+- **UP-010 Contract JSON Schema v1 (`DONE`, `#12`):** valid and invalid fixtures.
 - **UP-011 Contract loader:** actionable malformed JSON errors.
 - **UP-012 Path validator:** reject absolute, traversal, UNC, device and reparse escapes.
 - **UP-013 Python domain models:** project / release / run / assertion / status types.

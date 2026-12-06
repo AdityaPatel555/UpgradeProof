@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "all-assertions-app",
+    "name": "All Assertions Sample",
+    "application_id": "com.example.allassertions"
+  },
+  "platform": {
+    "os": "windows",
+    "architecture": "arm64"
+  },
+  "upgrade": {
+    "from": {
+      "version": "1.0.0",
+      "artifact": "artifacts/v1.exe",
+      "adapter": "tauri-nsis"
+    },
+    "to": {
+      "version": "2.0.0",
+      "artifact": "artifacts/v2.exe",
+      "adapter": "tauri-nsis"
+    }
+  },
+  "guest": {
+    "network": "disabled",
+    "timeout_seconds": 1200,
+    "memory_mb": 4096
+  },
+  "fixtures": {
+    "seed": 123,
+    "preset": "edge_cases",
+    "state_path": "state/before.json",
+    "seed_files": ["fixtures/extra.json"]
+  },
+  "steps": {
+    "install_previous": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-File", "scripts/v1.ps1"],
+      "working_dir": "scripts",
+      "timeout_seconds": 120,
+      "expected_exit_codes": [0],
+      "env": { "FIXTURE_SEED": "123" },
+      "capture_output": true
+    },
+    "upgrade": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-File", "scripts/v2.ps1"],
+      "timeout_seconds": 120,
+      "expected_exit_codes": [0, 3010]
+    },
+    "verify": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-File", "scripts/verify.ps1"],
+      "timeout_seconds": 120,
+      "expected_exit_codes": [0]
+    }
+  },
+  "assertions": [
+    { "id": "chk-exists", "type": "file_exists", "required": true, "path": "state/after.json" },
+    { "id": "chk-not-exists", "type": "file_not_exists", "required": false, "path": "state/stale.lock" },
+    {
+      "id": "chk-hash",
+      "type": "file_sha256_equals",
+      "required": true,
+      "path": "state/marker.txt",
+      "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "id": "chk-size",
+      "type": "file_size_within",
+      "required": true,
+      "path": "state/after.json",
+      "min_bytes": 10,
+      "max_bytes": 1048576
+    },
+    {
+      "id": "chk-json-eq",
+      "type": "json_path_equals",
+      "required": true,
+      "input": "state/after.json",
+      "json_path": "$.schema_version",
+      "expected": 2
+    },
+    {
+      "id": "chk-json-exists",
+      "type": "json_path_exists",
+      "required": true,
+      "input": "state/after.json",
+      "json_path": "$.preferences.default_sort"
+    },
+    {
+      "id": "chk-json-count",
+      "type": "json_array_count_equals",
+      "required": true,
+      "input": "state/after.json",
+      "json_path": "$.records",
+      "expected_count": 8
+    },
+    {
+      "id": "chk-records",
+      "type": "json_record_set_preserved",
+      "required": true,
+      "input": "state/after.json",
+      "baseline": "state/before.json",
+      "record_collection_path": "$.records",
+      "identity_key": "id",
+      "preserve_fields": ["title", "body"]
+    },
+    {
+      "id": "chk-transform",
+      "type": "json_field_transformed",
+      "required": false,
+      "input": "state/after.json",
+      "baseline": "state/before.json",
+      "record_collection_path": "$.records",
+      "identity_key": "id",
+      "source_field": "body",
+      "target_field": "priority",
+      "transform": "constant",
+      "transform_params": { "value": "normal" }
+    },
+    {
+      "id": "chk-exit",
+      "type": "command_exit_code",
+      "required": true,
+      "step": "upgrade",
+      "expected_exit_codes": [0, 3010]
+    },
+    {
+      "id": "chk-launch",
+      "type": "process_launches",
+      "required": false,
+      "executable": "app/sample-notes.exe",
+      "args": ["--headless-init"],
+      "timeout_seconds": 30,
+      "expected_exit_codes": [0]
+    }
+  ]
+}

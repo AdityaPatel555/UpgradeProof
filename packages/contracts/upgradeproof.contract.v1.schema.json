@@ -1,0 +1,505 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://upgradeproof.dev/schemas/upgradeproof.contract.v1.schema.json",
+  "title": "UpgradeProof Continuity Contract v1",
+  "description": "Strict schema for UpgradeProof v1 application continuity contracts. Unknown fields, host shell strings, enabled guest networking, and unsafe paths are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project",
+    "platform",
+    "upgrade",
+    "guest",
+    "steps",
+    "assertions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Contract schema major version. Only version 1 is supported."
+    },
+    "project": {
+      "$ref": "#/$defs/project"
+    },
+    "platform": {
+      "$ref": "#/$defs/platform"
+    },
+    "upgrade": {
+      "$ref": "#/$defs/upgrade"
+    },
+    "guest": {
+      "$ref": "#/$defs/guest"
+    },
+    "fixtures": {
+      "$ref": "#/$defs/fixtures"
+    },
+    "steps": {
+      "$ref": "#/$defs/steps"
+    },
+    "assertions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/assertion"
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "non_empty_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^(sha256:)?[a-fA-F0-9]{64}$"
+    },
+    "json_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^\\$(?:\\.[A-Za-z0-9_-]+|\\[[0-9]+\\]|\\[\\*\\])*$"
+    },
+    "safe_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "allOf": [
+        { "pattern": "^[^\\x00-\\x1f]+$" },
+        { "not": { "pattern": "^[/\\\\]" } },
+        { "not": { "pattern": ":" } },
+        { "not": { "pattern": "(^|[/\\\\])\\.\\.($|[/\\\\])" } },
+        { "not": { "pattern": "(^|[/\\\\])\\.($|[/\\\\])" } },
+        { "not": { "pattern": "[*<>?|\"\\x7f]" } },
+        { "not": { "pattern": "[\\s.]$" } }
+      ]
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "application_id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "name": { "$ref": "#/$defs/non_empty_text" },
+        "application_id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+        }
+      }
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "architecture"],
+      "properties": {
+        "os": {
+          "type": "string",
+          "const": "windows"
+        },
+        "architecture": {
+          "type": "string",
+          "enum": ["x64", "arm64"]
+        }
+      }
+    },
+    "release_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "artifact", "adapter"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$"
+        },
+        "artifact": {
+          "$ref": "#/$defs/safe_relative_path"
+        },
+        "adapter": {
+          "type": "string",
+          "enum": ["tauri-nsis"]
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    },
+    "upgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "$ref": "#/$defs/release_spec" },
+        "to": { "$ref": "#/$defs/release_spec" }
+      }
+    },
+    "guest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network", "timeout_seconds", "memory_mb"],
+      "properties": {
+        "network": {
+          "type": "string",
+          "const": "disabled"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 7200
+        },
+        "memory_mb": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 32768
+        }
+      }
+    },
+    "fixtures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seed", "preset"],
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "preset": {
+          "type": "string",
+          "enum": ["normal", "empty", "edge_cases", "large", "custom"]
+        },
+        "state_path": {
+          "$ref": "#/$defs/safe_relative_path"
+        },
+        "seed_files": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/safe_relative_path" }
+        }
+      }
+    },
+    "executable_name_or_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "allOf": [
+        { "pattern": "^[^\\x00-\\x1f]+$" },
+        { "not": { "pattern": "[;|&`<>\"\\r\\n]" } },
+        { "not": { "pattern": "^[/\\\\]" } },
+        { "not": { "pattern": ":" } },
+        { "not": { "pattern": "(^|[/\\\\])\\.\\.($|[/\\\\])" } }
+      ]
+    },
+    "step_command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executable", "args", "timeout_seconds", "expected_exit_codes"],
+      "properties": {
+        "executable": { "$ref": "#/$defs/executable_name_or_path" },
+        "args": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "working_dir": { "$ref": "#/$defs/safe_relative_path" },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "expected_exit_codes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "env": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "capture_output": {
+          "type": "boolean"
+        }
+      }
+    },
+    "steps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["install_previous", "upgrade", "verify"],
+      "properties": {
+        "install_previous": { "$ref": "#/$defs/step_command" },
+        "seed_fixtures": { "$ref": "#/$defs/step_command" },
+        "capture_baseline": { "$ref": "#/$defs/step_command" },
+        "upgrade": { "$ref": "#/$defs/step_command" },
+        "verify": { "$ref": "#/$defs/step_command" }
+      }
+    },
+    "assertion_file_exists": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "path"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "file_exists" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "path": { "$ref": "#/$defs/safe_relative_path" }
+      }
+    },
+    "assertion_file_not_exists": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "path"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "file_not_exists" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "path": { "$ref": "#/$defs/safe_relative_path" }
+      }
+    },
+    "assertion_file_sha256_equals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "path", "expected_sha256"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "file_sha256_equals" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "path": { "$ref": "#/$defs/safe_relative_path" },
+        "expected_sha256": { "$ref": "#/$defs/sha256_hex" }
+      }
+    },
+    "assertion_file_size_within": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "path", "min_bytes", "max_bytes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "file_size_within" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "path": { "$ref": "#/$defs/safe_relative_path" },
+        "min_bytes": { "type": "integer", "minimum": 0 },
+        "max_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "assertion_json_path_equals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "input", "json_path", "expected"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "json_path_equals" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "input": { "$ref": "#/$defs/safe_relative_path" },
+        "json_path": { "$ref": "#/$defs/json_path" },
+        "expected": {}
+      }
+    },
+    "assertion_json_path_exists": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "input", "json_path"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "json_path_exists" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "input": { "$ref": "#/$defs/safe_relative_path" },
+        "json_path": { "$ref": "#/$defs/json_path" }
+      }
+    },
+    "assertion_json_array_count_equals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "input", "json_path", "expected_count"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "json_array_count_equals" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "input": { "$ref": "#/$defs/safe_relative_path" },
+        "json_path": { "$ref": "#/$defs/json_path" },
+        "expected_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "assertion_json_record_set_preserved": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "required",
+        "input",
+        "baseline",
+        "record_collection_path",
+        "identity_key",
+        "preserve_fields"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "json_record_set_preserved" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "input": { "$ref": "#/$defs/safe_relative_path" },
+        "baseline": { "$ref": "#/$defs/safe_relative_path" },
+        "record_collection_path": { "$ref": "#/$defs/json_path" },
+        "identity_key": { "$ref": "#/$defs/non_empty_text" },
+        "preserve_fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/non_empty_text" }
+        }
+      }
+    },
+    "assertion_json_field_transformed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "required",
+        "input",
+        "baseline",
+        "record_collection_path",
+        "identity_key",
+        "source_field",
+        "target_field",
+        "transform"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "json_field_transformed" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "input": { "$ref": "#/$defs/safe_relative_path" },
+        "baseline": { "$ref": "#/$defs/safe_relative_path" },
+        "record_collection_path": { "$ref": "#/$defs/json_path" },
+        "identity_key": { "$ref": "#/$defs/non_empty_text" },
+        "source_field": { "$ref": "#/$defs/non_empty_text" },
+        "target_field": { "$ref": "#/$defs/non_empty_text" },
+        "transform": {
+          "type": "string",
+          "enum": ["word_count", "constant", "exact_copy", "prefix", "suffix"]
+        },
+        "transform_params": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null"]
+          }
+        }
+      }
+    },
+    "assertion_command_exit_code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "step", "expected_exit_codes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "command_exit_code" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "step": {
+          "type": "string",
+          "enum": ["install_previous", "seed_fixtures", "capture_baseline", "upgrade", "verify"]
+        },
+        "expected_exit_codes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        }
+      }
+    },
+    "assertion_process_launches": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "executable"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "type": { "const": "process_launches" },
+        "required": { "type": "boolean" },
+        "description": { "$ref": "#/$defs/non_empty_text" },
+        "executable": { "$ref": "#/$defs/executable_name_or_path" },
+        "args": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "expected_exit_codes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        }
+      }
+    },
+    "assertion": {
+      "oneOf": [
+        { "$ref": "#/$defs/assertion_file_exists" },
+        { "$ref": "#/$defs/assertion_file_not_exists" },
+        { "$ref": "#/$defs/assertion_file_sha256_equals" },
+        { "$ref": "#/$defs/assertion_file_size_within" },
+        { "$ref": "#/$defs/assertion_json_path_equals" },
+        { "$ref": "#/$defs/assertion_json_path_exists" },
+        { "$ref": "#/$defs/assertion_json_array_count_equals" },
+        { "$ref": "#/$defs/assertion_json_record_set_preserved" },
+        { "$ref": "#/$defs/assertion_json_field_transformed" },
+        { "$ref": "#/$defs/assertion_command_exit_code" },
+        { "$ref": "#/$defs/assertion_process_launches" }
+      ]
+    }
+  }
+}

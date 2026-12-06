@@ -8,8 +8,8 @@ use crate::state::{
     STATE_SCHEMA_V2,
 };
 use crate::store::{
-    load_any_state, save_state_v2_atomic, save_v1_backup_atomic, state_file_path,
-    v1_backup_file_path,
+    load_any_state, recover_backup_if_needed, save_state_v2_atomic, save_v1_backup_atomic,
+    state_file_path, v1_backup_file_path,
 };
 use crate::APP_ID;
 
@@ -154,6 +154,7 @@ pub fn init_or_load_v2_with_migration(
     target_app_version: &str,
 ) -> Result<StateV2, StateError> {
     let target = state_file_path(state_dir);
+    let _ = recover_backup_if_needed(&target)?;
     if !target.exists() {
         let fresh = StateV2::empty_default(target_app_version);
         save_state_v2_atomic(state_dir, &fresh)?;

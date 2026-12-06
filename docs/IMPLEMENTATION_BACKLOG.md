@@ -31,7 +31,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-021 Fake Sandbox adapter (`DONE`, `#42`):** deterministic non-executing `FakeSandboxAdapter` (`upgradeproof.testing.fake_adapters`), atomic precondition checks (including empty-plan rejection), legal simulated lifecycle with injectable UTC clock, `SKIPPED` planned assertions with `SIMULATED` terminal status/verdict and `sandbox_adapter="simulated"`, and `ReportExporter` integration.
 
 ## M2 — Host / Sandbox
-- **UP-022 Preflight model:** READY / DEGRADED / BLOCKED capabilities.
+- **UP-022 Preflight model (`IN PROGRESS`, `#44`):** pure immutable preflight readiness model (`upgradeproof.preflight`) with `READY` / `DEGRADED` / `BLOCKED` aggregation, `AVAILABLE` / `UNAVAILABLE` / `UNKNOWN` capability states, required vs. optional semantics, strict validation/bounds, and round-trip serialization (non-detecting; host probes remain `UP-023`).
 - **UP-023 Sandbox preflight:** detect feature / virtualization; no state-changing enablement.
 - **UP-024 Staging manager:** per-run input / output folders; canonical paths / cleanup tests.
 - **UP-025 WSB generator:** network disabled, clipboard / audio / video disabled, minimal mappings.

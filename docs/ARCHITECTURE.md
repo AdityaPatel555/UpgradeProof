@@ -43,10 +43,15 @@ Project / release screens, contract feedback, preflight, run timeline, result / 
 
 ### Python engine
 - Contract schema / semantic validation.
-- Domain models, test-plan generation, assertions and reports.
+- Domain models, host-independent preflight readiness model (`READY` / `DEGRADED` / `BLOCKED`), test-plan generation, assertions and reports.
 - Run state and local persistence abstractions.
 - Fake sandbox adapter for deterministic tests.
 - No direct host execution of target commands.
+
+### Host preflight boundary
+- `upgradeproof.preflight` (`UP-022`) aggregates explicit `AVAILABLE` / `UNAVAILABLE` / `UNKNOWN` capability records deterministically: required `UNAVAILABLE` or `UNKNOWN` checks yield `BLOCKED` (`can_execute=False`), optional `UNAVAILABLE` or `UNKNOWN` checks yield `DEGRADED` (`can_execute=True`), and all-`AVAILABLE` non-empty sets yield `READY` (`can_execute=True`).
+- `UNKNOWN` is never treated as `AVAILABLE`, and callers cannot override derived readiness status.
+- Modeling/aggregation is strictly separated from actual OS/feature detection (`UP-023`); preflight checks are read-only and never modify Windows features, virtualization settings, or host configuration.
 
 ### Guest runner
 - Verify staged manifest and file hashes.

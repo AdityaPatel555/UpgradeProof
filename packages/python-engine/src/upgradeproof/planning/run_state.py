@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 import hashlib
+import math
 from types import MappingProxyType
 from typing import Any
 
@@ -237,6 +238,105 @@ def allowed_transitions(
     return frozenset(candidates)
 
 
+def _expected_event_id(run_id: str, sequence: int) -> str:
+    """Returns the deterministic event identifier for a run and 1-based sequence."""
+    return f"evt_{run_id}_{sequence:04d}"
+
+
+def _validate_json_payload_equal(actual: Any, expected: Any, *, field: str) -> None:
+    """Recursively compares two JSON-compatible values with strict key, sequence, and type checks."""
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping):
+            raise DomainValidationError(
+                field,
+                f"expected JSON object mapping, got {type(actual).__name__}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        for key in expected:
+            if key not in actual:
+                raise DomainValidationError(
+                    f"{field}.{key}",
+                    f"missing expected payload field '{key}'",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+        for key in sorted(actual, key=str):
+            if key not in expected:
+                raise DomainValidationError(
+                    f"{field}.{key}",
+                    f"unexpected payload field '{key}'",
+                    code="EVENT_PAYLOAD_MISMATCH",
+                )
+        for key in expected:
+            _validate_json_payload_equal(actual[key], expected[key], field=f"{field}.{key}")
+        return
+
+    if isinstance(expected, Sequence) and not isinstance(expected, (str, bytes, bytearray)):
+        if not isinstance(actual, Sequence) or isinstance(actual, (str, bytes, bytearray)):
+            raise DomainValidationError(
+                field,
+                f"expected JSON array sequence, got {type(actual).__name__}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        if len(actual) != len(expected):
+            raise DomainValidationError(
+                field,
+                f"expected sequence length {len(expected)}, got {len(actual)}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        for index, (actual_item, expected_item) in enumerate(zip(actual, expected, strict=True)):
+            _validate_json_payload_equal(actual_item, expected_item, field=f"{field}[{index}]")
+        return
+
+    if expected is None:
+        if actual is not None:
+            raise DomainValidationError(
+                field,
+                f"expected null payload value, got {actual!r}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        return
+
+    if isinstance(expected, bool):
+        if not isinstance(actual, bool) or actual is not expected:
+            raise DomainValidationError(
+                field,
+                f"expected boolean payload value {expected!r}, got {actual!r}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        return
+
+    if isinstance(expected, (int, float)):
+        if (
+            isinstance(actual, bool)
+            or not isinstance(actual, (int, float))
+            or not math.isfinite(actual)
+            or not math.isfinite(expected)
+            or actual != expected
+        ):
+            raise DomainValidationError(
+                field,
+                f"expected numeric payload value {expected!r}, got {actual!r}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        return
+
+    if isinstance(expected, str):
+        if not isinstance(actual, str) or actual != expected:
+            raise DomainValidationError(
+                field,
+                f"expected string payload value {expected!r}, got {actual!r}",
+                code="EVENT_PAYLOAD_MISMATCH",
+            )
+        return
+
+    if type(actual) is not type(expected) or actual != expected:
+        raise DomainValidationError(
+            field,
+            f"payload value {actual!r} does not match expected {expected!r}",
+            code="EVENT_PAYLOAD_MISMATCH",
+        )
+
+
 def _event_type_for_transition(
     from_status: RunLifecycleStatus | None,
     to_status: RunLifecycleStatus,
@@ -424,6 +524,15 @@ def _validate_transition_history(
                     ),
                     code="HISTORY_TIMESTAMP_PRECEDES_START",
                 )
+            if rec.occurred_at != run.started_at:
+                raise DomainValidationError(
+                    "history[0].occurred_at",
+                    (
+                        f"initial history timestamp {rec.occurred_at.isoformat()} does not match "
+                        f"run started_at {run.started_at.isoformat()}"
+                    ),
+                    code="HISTORY_TIMESTAMP_MISMATCH",
+                )
         else:
             prev = normalized[-1]
             if prev.to_status.is_terminal:
@@ -483,14 +592,13 @@ def _validate_transition_history(
             ),
             code="HISTORY_VERDICT_MISMATCH",
         )
-    if (
-        last.error_code is not None
-        and run.error_code is not None
-        and last.error_code != run.error_code
-    ):
+    if last.error_code != run.error_code:
         raise DomainValidationError(
             "history",
-            f"last history error_code '{last.error_code}' does not match run error_code '{run.error_code}'",
+            (
+                f"last history error_code {last.error_code!r} does not match "
+                f"run error_code {run.error_code!r}"
+            ),
             code="HISTORY_ERROR_CODE_MISMATCH",
         )
     if run.status.is_terminal and last.occurred_at != run.finished_at:
@@ -569,6 +677,14 @@ def _validate_events(
             )
         seen_sequences.add(evt.sequence)
 
+        expected_id = _expected_event_id(run.id, record.sequence)
+        if evt.id != expected_id:
+            raise DomainValidationError(
+                f"{prefix}.id",
+                f"expected deterministic event id '{expected_id}', got '{evt.id}'",
+                code="EVENT_ID_MISMATCH",
+            )
+
         if evt.occurred_at != record.occurred_at:
             raise DomainValidationError(
                 f"{prefix}.occurred_at",
@@ -587,102 +703,15 @@ def _validate_events(
                 code="EVENT_TYPE_MISMATCH",
             )
 
-        payload = evt.payload
-        if payload.get("status") != record.to_status.value:
-            raise DomainValidationError(
-                f"{prefix}.payload.status",
-                (
-                    f"event payload status {payload.get('status')!r} does not match "
-                    f"history status '{record.to_status.value}'"
-                ),
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-        if payload.get("execution_mode") != run.execution_mode.value:
-            raise DomainValidationError(
-                f"{prefix}.payload.execution_mode",
-                (
-                    f"event payload execution_mode {payload.get('execution_mode')!r} does not match "
-                    f"run execution_mode '{run.execution_mode.value}'"
-                ),
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if record.from_status is None:
-            if payload.get("from_status") is not None:
-                raise DomainValidationError(
-                    f"{prefix}.payload.from_status",
-                    "initial entry event must not carry non-null from_status",
-                    code="EVENT_PAYLOAD_MISMATCH",
-                )
-        elif payload.get("from_status") != record.from_status.value:
-            raise DomainValidationError(
-                f"{prefix}.payload.from_status",
-                (
-                    f"event payload from_status {payload.get('from_status')!r} does not match "
-                    f"history from_status '{record.from_status.value}'"
-                ),
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if record.verdict is None:
-            if payload.get("verdict") is not None:
-                raise DomainValidationError(
-                    f"{prefix}.payload.verdict",
-                    "non-terminal event must not carry a final verdict",
-                    code="EVENT_PAYLOAD_MISMATCH",
-                )
-        elif payload.get("verdict") != record.verdict.value:
-            raise DomainValidationError(
-                f"{prefix}.payload.verdict",
-                (
-                    f"event payload verdict {payload.get('verdict')!r} does not match "
-                    f"history verdict '{record.verdict.value}'"
-                ),
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if record.error_code is None:
-            if payload.get("error_code") is not None:
-                raise DomainValidationError(
-                    f"{prefix}.payload.error_code",
-                    "event payload carries error_code absent from history record",
-                    code="EVENT_PAYLOAD_MISMATCH",
-                )
-        elif payload.get("error_code") != record.error_code:
-            raise DomainValidationError(
-                f"{prefix}.payload.error_code",
-                (
-                    f"event payload error_code {payload.get('error_code')!r} does not match "
-                    f"history error_code '{record.error_code}'"
-                ),
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if not record.is_checkpoint and payload.get("checkpoint") is not None:
-            raise DomainValidationError(
-                f"{prefix}.payload.checkpoint",
-                "verified history event must not be marked as checkpoint",
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if "reason" in payload and payload["reason"] != record.reason:
-            raise DomainValidationError(
-                f"{prefix}.payload.reason",
-                "event payload reason does not match history record reason",
-                code="EVENT_PAYLOAD_MISMATCH",
-            )
-
-        if "metadata" in payload:
-            payload_meta = _freeze_json_mapping(
-                payload["metadata"],
-                field=f"{prefix}.payload.metadata",
-            )
-            if payload_meta != record.metadata:
-                raise DomainValidationError(
-                    f"{prefix}.payload.metadata",
-                    "event payload metadata does not match history record metadata",
-                    code="EVENT_PAYLOAD_MISMATCH",
-                )
+        expected_payload = _build_record_event_payload(
+            record,
+            execution_mode=run.execution_mode,
+        )
+        _validate_json_payload_equal(
+            evt.payload,
+            expected_payload,
+            field=f"{prefix}.payload",
+        )
 
         validated.append(evt)
 
@@ -980,7 +1009,7 @@ class RunStateMachine:
         if events is None:
             validated_events = [
                 RunEvent(
-                    id=f"evt_{run.id}_{record.sequence:04d}",
+                    id=_expected_event_id(run.id, record.sequence),
                     run_id=run.id,
                     sequence=record.sequence,
                     occurred_at=record.occurred_at,
@@ -1200,7 +1229,7 @@ class RunStateMachine:
             metadata=frozen_meta,
         )
         event = RunEvent(
-            id=f"evt_{self._run.id}_{next_seq:04d}",
+            id=_expected_event_id(self._run.id, next_seq),
             run_id=self._run.id,
             sequence=next_seq,
             occurred_at=ts,

@@ -1,0 +1,1015 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://upgradeproof.dev/schemas/upgradeproof.report.v1.schema.json",
+  "title": "UpgradeProof Test Report v1",
+  "description": "Strict schema for UpgradeProof v1 canonical test run reports. Distinguishes terminal lifecycle status from test verdict and execution mode, forbids active run phases, rejects simulated runs claiming PASS, rejects arbitrary environment dumps, personal profile paths, unsafe artifact paths, binary artifact contents, and unexpected properties.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "report_schema_version",
+    "run",
+    "project",
+    "upgrade",
+    "environment",
+    "contract",
+    "summary",
+    "assertions",
+    "artifacts",
+    "limitations",
+    "integrity"
+  ],
+  "properties": {
+    "report_schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Report schema major version. Only version 1 is supported."
+    },
+    "run": {
+      "$ref": "#/$defs/run"
+    },
+    "project": {
+      "$ref": "#/$defs/project"
+    },
+    "upgrade": {
+      "$ref": "#/$defs/upgrade"
+    },
+    "environment": {
+      "$ref": "#/$defs/environment"
+    },
+    "contract": {
+      "$ref": "#/$defs/contract"
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "assertions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1024,
+      "description": "Evaluated (and plan-synthesized) assertion results for the run. May be empty only for non-PASSED early-termination runs.",
+      "items": {
+        "$ref": "#/$defs/assertion_result"
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1024,
+      "description": "Artifact metadata records associated with the run. Binary file contents are never embedded.",
+      "items": {
+        "$ref": "#/$defs/artifact_record"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "description": "Bounded human-readable notes describing execution, platform, or verification limitations.",
+      "items": {
+        "$ref": "#/$defs/limitation_text"
+      }
+    },
+    "integrity": {
+      "$ref": "#/$defs/integrity"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "run": {
+            "type": "object",
+            "properties": {
+              "execution_mode": {
+                "const": "simulated"
+              }
+            },
+            "required": [
+              "execution_mode"
+            ]
+          }
+        },
+        "required": [
+          "run"
+        ]
+      },
+      "then": {
+        "properties": {
+          "environment": {
+            "type": "object",
+            "properties": {
+              "sandbox_adapter": {
+                "not": {
+                  "const": "windows-sandbox"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "run": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "const": "PASSED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          }
+        },
+        "required": [
+          "run"
+        ]
+      },
+      "then": {
+        "properties": {
+          "summary": {
+            "type": "object",
+            "properties": {
+              "total_assertions": {
+                "minimum": 1
+              },
+              "required_passed": {
+                "minimum": 1
+              },
+              "required_failed": {
+                "const": 0
+              },
+              "required_blocked": {
+                "const": 0
+              },
+              "required_error": {
+                "const": 0
+              },
+              "required_skipped": {
+                "const": 0
+              }
+            }
+          },
+          "assertions": {
+            "minItems": 1,
+            "items": {
+              "if": {
+                "type": "object",
+                "properties": {
+                  "required": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "required"
+                ]
+              },
+              "then": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "const": "PASS"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "description": "Stable entity identifier aligned with domain validate_identifier().",
+      "allOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$"
+        },
+        {
+          "not": {
+            "pattern": "\\.\\."
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "application_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "description": "Stable application identifier aligned with domain validate_application_id().",
+      "allOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+        },
+        {
+          "not": {
+            "pattern": "\\.\\."
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Release or engine version string aligned with domain validate_version().",
+      "allOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 71,
+      "maxLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Canonical SHA-256 digest normalized as 'sha256:<64-lowercase-hex>'."
+    },
+    "utc_timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "minLength": 20,
+      "maxLength": 64,
+      "description": "RFC 3339 timestamp with explicit timezone offset (canonical UTC 'Z').",
+      "allOf": [
+        {
+          "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt](?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60)(?:\\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "safe_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "description": "Safe relative path aligned with security.paths.validate_relative_path(); rejects absolute, traversal, UNC, device, ADS, control, and reserved Windows device paths.",
+      "allOf": [
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^\\s"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^[/\\\\]"
+          }
+        },
+        {
+          "not": {
+            "pattern": ":"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[/\\\\]{2}|[/\\\\]$"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])\\.\\.($|[/\\\\])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])\\.($|[/\\\\])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[*<>?|\"]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\s.]([/\\\\]|$)"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.[^/\\\\]*)?($|[/\\\\])"
+          }
+        }
+      ]
+    },
+    "project_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "error_code_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "message_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "env_metadata_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "limitation_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "media_type": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 129,
+      "description": "RFC media type aligned with domain ArtifactRecord._MEDIA_TYPE_RE.",
+      "allOf": [
+        {
+          "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+        },
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        }
+      ]
+    },
+    "terminal_run_status": {
+      "type": "string",
+      "enum": [
+        "PASSED",
+        "FAILED",
+        "BLOCKED",
+        "INFRASTRUCTURE_ERROR",
+        "CANCELLED",
+        "TIMED_OUT",
+        "SIMULATED"
+      ],
+      "description": "Terminal RunLifecycleStatus values only. Active execution phases are excluded from reports."
+    },
+    "test_verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "BLOCKED",
+        "ERROR",
+        "CANCELLED",
+        "SIMULATED"
+      ],
+      "description": "Final TestVerdict values, kept distinct from RunLifecycleStatus."
+    },
+    "execution_mode": {
+      "type": "string",
+      "enum": [
+        "windows-sandbox",
+        "simulated"
+      ]
+    },
+    "installer_adapter": {
+      "type": "string",
+      "enum": [
+        "tauri-nsis"
+      ]
+    },
+    "assertion_status": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "SKIPPED",
+        "BLOCKED",
+        "ERROR"
+      ]
+    },
+    "artifact_kind": {
+      "type": "string",
+      "enum": [
+        "installer",
+        "state_snapshot",
+        "log",
+        "manifest",
+        "report",
+        "screenshot",
+        "database",
+        "other"
+      ]
+    },
+    "artifact_trust_status": {
+      "type": "string",
+      "enum": [
+        "untrusted",
+        "validated",
+        "rejected"
+      ]
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "status",
+        "verdict",
+        "execution_mode",
+        "started_at",
+        "finished_at",
+        "duration_ms"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "status": {
+          "$ref": "#/$defs/terminal_run_status"
+        },
+        "verdict": {
+          "$ref": "#/$defs/test_verdict"
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/execution_mode"
+        },
+        "started_at": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "finished_at": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/error_code_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/message_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "PASSED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "PASS"
+              },
+              "execution_mode": {
+                "const": "windows-sandbox"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "FAILED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "FAIL"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "BLOCKED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "BLOCKED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "INFRASTRUCTURE_ERROR",
+                  "TIMED_OUT"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "ERROR"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "CANCELLED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "CANCELLED"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "SIMULATED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "verdict": {
+                "const": "SIMULATED"
+              },
+              "execution_mode": {
+                "const": "simulated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "execution_mode": {
+                "const": "simulated"
+              }
+            },
+            "required": [
+              "execution_mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "not": {
+                  "const": "PASSED"
+                }
+              },
+              "verdict": {
+                "not": {
+                  "const": "PASS"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "execution_mode": {
+                "const": "windows-sandbox"
+              }
+            },
+            "required": [
+              "execution_mode"
+            ]
+          },
+          "then": {
+            "properties": {
+              "status": {
+                "not": {
+                  "const": "SIMULATED"
+                }
+              },
+              "verdict": {
+                "not": {
+                  "const": "SIMULATED"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "application_id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "name": {
+          "$ref": "#/$defs/project_name"
+        },
+        "application_id": {
+          "$ref": "#/$defs/application_id"
+        }
+      }
+    },
+    "upgrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "from_version",
+        "to_version",
+        "from_artifact_sha256",
+        "to_artifact_sha256",
+        "from_installer_adapter",
+        "to_installer_adapter"
+      ],
+      "properties": {
+        "from_version": {
+          "$ref": "#/$defs/version"
+        },
+        "to_version": {
+          "$ref": "#/$defs/version"
+        },
+        "from_artifact_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "to_artifact_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "from_installer_adapter": {
+          "$ref": "#/$defs/installer_adapter"
+        },
+        "to_installer_adapter": {
+          "$ref": "#/$defs/installer_adapter"
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine_version"
+      ],
+      "properties": {
+        "host_os": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/env_metadata_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host_build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/env_metadata_text"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox_adapter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sandbox_network": {
+          "enum": [
+            "disabled",
+            null
+          ]
+        },
+        "engine_version": {
+          "$ref": "#/$defs/version"
+        }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_assertions",
+        "required_passed",
+        "required_failed",
+        "required_blocked",
+        "required_error",
+        "required_skipped",
+        "optional_passed",
+        "optional_failed",
+        "optional_blocked",
+        "optional_error",
+        "optional_skipped"
+      ],
+      "properties": {
+        "total_assertions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_error": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required_skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional_passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional_failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional_blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional_error": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "optional_skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "assertion_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "assertion_id",
+        "status",
+        "required",
+        "expected",
+        "observed",
+        "message",
+        "evidence_ids"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "assertion_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "status": {
+          "$ref": "#/$defs/assertion_status"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "expected": {
+          "description": "Expected assertion value. Intentionally permits any valid JSON value including null."
+        },
+        "observed": {
+          "description": "Observed assertion value. Intentionally permits any valid JSON value including null."
+        },
+        "message": {
+          "$ref": "#/$defs/message_text"
+        },
+        "evidence_ids": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "artifact_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "run_id",
+        "kind",
+        "relative_path",
+        "sha256",
+        "size_bytes",
+        "media_type",
+        "trusted_status",
+        "created_at"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "run_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "kind": {
+          "$ref": "#/$defs/artifact_kind"
+        },
+        "relative_path": {
+          "$ref": "#/$defs/safe_relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "media_type": {
+          "$ref": "#/$defs/media_type"
+        },
+        "trusted_status": {
+          "$ref": "#/$defs/artifact_trust_status"
+        },
+        "created_at": {
+          "$ref": "#/$defs/utc_timestamp"
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_sha256"
+      ],
+      "properties": {
+        "manifest_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

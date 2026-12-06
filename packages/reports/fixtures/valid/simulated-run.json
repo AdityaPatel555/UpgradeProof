@@ -1,0 +1,96 @@
+{
+  "report_schema_version": 1,
+  "run": {
+    "id": "run_01JSIM000007",
+    "status": "SIMULATED",
+    "verdict": "SIMULATED",
+    "execution_mode": "simulated",
+    "started_at": "2026-01-07T08:00:00Z",
+    "finished_at": "2026-01-07T08:00:02Z",
+    "duration_ms": 2000
+  },
+  "project": {
+    "id": "sample-notes-m0",
+    "name": "Sample Notes",
+    "application_id": "com.upgradeproof.samplenotes"
+  },
+  "upgrade": {
+    "from_version": "1.0.0",
+    "to_version": "2.0.0",
+    "from_artifact_sha256": "sha256:5a9cda563304131695cadd29ae14ac8e4579ec80da9ac84cefa07bd54a08d550",
+    "to_artifact_sha256": "sha256:8de97d6682883ef3b6318878f83be966dfa45d48bc0b22c1a8f89ba6fc6eaefb",
+    "from_installer_adapter": "tauri-nsis",
+    "to_installer_adapter": "tauri-nsis"
+  },
+  "environment": {
+    "host_os": "Windows 11 Pro",
+    "sandbox_adapter": "simulated",
+    "sandbox_network": "disabled",
+    "engine_version": "0.1.0"
+  },
+  "contract": {
+    "schema_version": 1,
+    "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "summary": {
+    "total_assertions": 2,
+    "required_passed": 1,
+    "required_failed": 0,
+    "required_blocked": 0,
+    "required_error": 0,
+    "required_skipped": 0,
+    "optional_passed": 1,
+    "optional_failed": 0,
+    "optional_blocked": 0,
+    "optional_error": 0,
+    "optional_skipped": 0
+  },
+  "assertions": [
+    {
+      "id": "asr_schema_version_updated_sim1",
+      "assertion_id": "schema-version-updated",
+      "status": "PASS",
+      "required": true,
+      "expected": 2,
+      "observed": 2,
+      "message": "Simulated fixture check observed schema_version == 2.",
+      "evidence_ids": [
+        "art_sim_state"
+      ],
+      "duration_ms": 1
+    },
+    {
+      "id": "asr_optional_launch_sim2",
+      "assertion_id": "optional-launch-check",
+      "status": "PASS",
+      "required": false,
+      "expected": [
+        0
+      ],
+      "observed": [
+        0
+      ],
+      "message": "Simulated process launch check recorded synthetic exit code 0.",
+      "evidence_ids": []
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art_sim_state",
+      "run_id": "run_01JSIM000007",
+      "kind": "state_snapshot",
+      "relative_path": "simulated/after.json",
+      "sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "size_bytes": 512,
+      "media_type": "application/json",
+      "trusted_status": "validated",
+      "created_at": "2026-01-07T08:00:01Z"
+    }
+  ],
+  "limitations": [
+    "Executed with simulated adapter; does not verify real Windows Sandbox isolation or installer execution."
+  ],
+  "integrity": {
+    "manifest_sha256": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  }
+}

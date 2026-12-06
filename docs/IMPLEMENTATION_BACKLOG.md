@@ -1,0 +1,78 @@
+# Implementation Backlog — Issue-Sized Tasks
+
+IDs are stable; Antigravity should create GitHub issues and update status. Initial status: READY except where environment prerequisites block execution.
+
+## M0 — Sample target proof
+- **UP-001 Repository bootstrap:** public repo, `main`, README, license proposal, `.gitignore`, CONTRIBUTING / SECURITY. Acceptance: public standalone repo, no secrets.
+- **UP-002 Sample target v1 shell:** minimal Tauri app, stable ID, visible 1.0.0 version.
+- **UP-003 v1 persisted state:** synthetic records / preferences under app data; stable IDs.
+- **UP-004 Fixture generator:** fixed-seed records with relationships / optional fields.
+- **UP-005 Sample target v2 shell:** 2.0.0 with new format.
+- **UP-006 v2 migration:** preserve identity and fields; tests normal / edge fixtures.
+- **UP-007 Broken migration fixture:** test-only dropped / corrupted record; verifier detects.
+- **UP-008 NSIS packaging proof:** build v1 / v2; record artifact hashes and installer commands.
+- **UP-009 Manual upgrade proof:** execute on disposable test machine / Sandbox; document before / after and broken case.
+
+## M1 — Contract and engine
+- **UP-010 Contract JSON Schema v1:** valid and invalid fixtures.
+- **UP-011 Contract loader:** actionable malformed JSON errors.
+- **UP-012 Path validator:** reject absolute, traversal, UNC, device and reparse escapes.
+- **UP-013 Python domain models:** project / release / run / assertion / status types.
+- **UP-014 Test planner:** deterministic plan; no target execution while planning.
+- **UP-015 Run state machine:** legal transitions and terminal states.
+- **UP-016 File assertion adapter:** exists / not exists / hash / size.
+- **UP-017 JSON assertion adapter:** path exists / equals / array count.
+- **UP-018 JSON record preservation:** compare stable IDs and selected fields.
+- **UP-019 Report JSON schema:** versioned envelope and golden fixtures.
+- **UP-020 JSON exporter:** canonical report.
+- **UP-021 Fake Sandbox adapter:** all results explicitly SIMULATED.
+
+## M2 — Host / Sandbox
+- **UP-022 Preflight model:** READY / DEGRADED / BLOCKED capabilities.
+- **UP-023 Sandbox preflight:** detect feature / virtualization; no state-changing enablement.
+- **UP-024 Staging manager:** per-run input / output folders; canonical paths / cleanup tests.
+- **UP-025 WSB generator:** network disabled, clipboard / audio / video disabled, minimal mappings.
+- **UP-026 Guest bootstrap:** verify manifest / hashes, bounded result.
+- **UP-027 Sandbox lifecycle adapter:** start / wait / cancel / cleanup; actual supported-host tests.
+- **UP-028 Artifact collector:** manifest, path, file count / size validation; malicious output tests.
+- **UP-029 Timeout / cancellation:** correct terminal result and cleanup report.
+
+## M3 — End-to-end upgrade
+- **UP-030 Guest install previous:** run v1 installer inside guest; prove no host execution.
+- **UP-031 Fixture seeding:** create state and expected manifest.
+- **UP-032 Baseline capture:** before-state output and hash.
+- **UP-033 Guest target upgrade:** run v2 with explicit exit-code handling.
+- **UP-034 Post-upgrade verification:** broken migration yields FAIL.
+- **UP-035 Full run orchestration:** connect phases; real E2E pass and fail.
+- **UP-036 Persist history:** restart reconstructs completed run.
+- **UP-037 Evidence manifest:** validate / hash guest artifacts.
+
+## M4 — SQLite / reports
+- **UP-038 SQLite integrity check:** healthy / damaged fixtures.
+- **UP-039 Foreign-key check:** broken relationship fixture.
+- **UP-040 Read-only scalar / count:** reject mutations; bounds on result / time.
+- **UP-041 Stable-key row comparison:** missing / changed records detected.
+- **UP-042 Safe HTML report:** guest HTML payload rendered as text.
+- **UP-043 Run comparison:** immutable runs compare correctly.
+
+## M5 — UI
+- **UP-044 Rust↔Python handshake:** protocol v1; mismatch fails safely.
+- **UP-045 Rust process supervisor:** protocol stdout, stderr logs, message bounds.
+- **UP-046 Project dashboard:** real persisted values and empty state.
+- **UP-047 Project / release screen:** update metadata and recompute changed hashes.
+- **UP-048 Contract validation UI:** displays engine validation errors.
+- **UP-049 New run screen:** preflight cannot be bypassed.
+- **UP-050 Live timeline:** reload reconstructs event history.
+- **UP-051 Result / evidence screen:** report matches canonical persisted result.
+
+## M6–M8 (evidence-gated)
+- **UP-052 MSI adapter**
+- **UP-053 Multi-hop version paths**
+- **UP-054 Controlled failure injection**
+- **UP-055 UI Automation / optional WinApp CLI capability probe**
+- **UP-056 CLI runner**
+- **UP-057 GitHub Actions on supported self-hosted Windows runner**
+- **UP-058 User research with at least three external developers**
+
+## Issue execution rule
+Split a task further only if it has multiple independently testable outcomes. Never split atomically related code solely for commit count. Do not start all tasks in parallel; one active implementation task per agent unless genuinely independent.

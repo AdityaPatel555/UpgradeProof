@@ -1,0 +1,111 @@
+# System Architecture
+
+## 1. Style
+A local modular desktop app: React UI, trusted Rust host controller, Python test engine and isolated Windows guest. No local HTTP server in MVP. UI uses Tauri commands / events. Rust supervises Python over versioned NDJSON. Target application code runs only inside Windows Sandbox.
+
+## 2. Context diagram
+
+```mermaid
+flowchart TB
+  User[Developer] --> UI[React + TypeScript]
+  UI <-->|Tauri commands / events| Host[Rust host controller]
+  Host <-->|Versioned NDJSON over stdio| Engine[Python test engine]
+  Engine --> DB[(SQLite metadata)]
+  Host --> Stage[Per-run staged input]
+  Host --> Sandbox[Windows Sandbox guest]
+  Stage -->|Read-only mapping| Sandbox
+  Sandbox --> Runner[Guest bootstrap / runner]
+  Runner --> Target[Old and target installers / app]
+  Runner --> Output[Dedicated writable output mapping]
+  Output -->|Untrusted artifacts validated on host| Host
+  Host --> Reports[Reports and evidence]
+```
+
+## 3. Trust boundaries
+
+- **Trusted host:** UpgradeProof Rust controller, local metadata and explicit user configuration. It must never execute target commands.
+- **Untrusted input:** Installers, contracts, commands, scripts and imported archives. Validate before staging; continue treating as untrusted.
+- **Isolated guest:** Target installer, application and declared fixture / verification scripts. Network disabled by default; only explicit per-run staging mapped.
+- **Untrusted output:** Logs, JSON results, database copies, screenshots and archives. Validate paths, sizes, types and manifest; never execute output.
+
+## 4. Responsibilities
+
+### React / TypeScript
+Project / release screens, contract feedback, preflight, run timeline, result / evidence inspection and report export. UI state is a projection, never authoritative.
+
+### Rust host
+- Supervise Python process and validate IPC.
+- Generate `.wsb`, stage files and start / monitor Sandbox.
+- Manage timeout, cancellation, cleanup and run locks.
+- Validate guest output paths and sizes.
+- Expose typed, permission-scoped Tauri commands / events.
+- Never offer a generic arbitrary-shell command to webview.
+
+### Python engine
+- Contract schema / semantic validation.
+- Domain models, test-plan generation, assertions and reports.
+- Run state and local persistence abstractions.
+- Fake sandbox adapter for deterministic tests.
+- No direct host execution of target commands.
+
+### Guest runner
+- Verify staged manifest and file hashes.
+- Execute declared steps inside guest.
+- Capture bounded output.
+- Emit versioned result manifest.
+- Write only inside designated output mapping.
+
+## 5. Run state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> CREATED
+  CREATED --> VALIDATING
+  VALIDATING --> BLOCKED: invalid inputs / prerequisites
+  VALIDATING --> STAGING: valid
+  STAGING --> STARTING_SANDBOX
+  STARTING_SANDBOX --> BLOCKED: Sandbox unavailable
+  STARTING_SANDBOX --> GUEST_BOOTSTRAP
+  GUEST_BOOTSTRAP --> INSTALLING_BASELINE
+  INSTALLING_BASELINE --> SEEDING_FIXTURES
+  SEEDING_FIXTURES --> CAPTURING_BASELINE
+  CAPTURING_BASELINE --> UPGRADING
+  UPGRADING --> VERIFYING
+  VERIFYING --> COLLECTING_EVIDENCE
+  COLLECTING_EVIDENCE --> PASSED
+  COLLECTING_EVIDENCE --> FAILED
+  GUEST_BOOTSTRAP --> INFRASTRUCTURE_ERROR
+  INSTALLING_BASELINE --> INFRASTRUCTURE_ERROR
+  SEEDING_FIXTURES --> INFRASTRUCTURE_ERROR
+  CAPTURING_BASELINE --> INFRASTRUCTURE_ERROR
+  UPGRADING --> INFRASTRUCTURE_ERROR
+  VERIFYING --> INFRASTRUCTURE_ERROR
+  CREATED --> CANCELLED
+  VALIDATING --> CANCELLED
+  STAGING --> CANCELLED
+  STARTING_SANDBOX --> CANCELLED
+  GUEST_BOOTSTRAP --> CANCELLED
+  INSTALLING_BASELINE --> CANCELLED
+  SEEDING_FIXTURES --> CANCELLED
+  CAPTURING_BASELINE --> CANCELLED
+  UPGRADING --> CANCELLED
+  VERIFYING --> CANCELLED
+  COLLECTING_EVIDENCE --> CANCELLED
+```
+
+Terminal states: `PASSED`, `FAILED`, `BLOCKED`, `INFRASTRUCTURE_ERROR`, `CANCELLED`, `TIMED_OUT`, `SIMULATED`. PASS requires every mandatory phase to complete and every required assertion to pass.
+
+## 6. Process topology
+- Tauri / Rust desktop process.
+- Supervised Python child process; stdout protocol only, stderr structured redacted logs.
+- Disposable Sandbox guest.
+- No target process is started as a host child.
+
+## 7. Persistence
+SQLite stores projects, contract snapshots / hashes, release metadata, run state, lifecycle events, assertion results and artifact metadata. Large evidence lives under the per-user app-data directory and is referenced by safe relative path. Never store secrets or private signing keys.
+
+## 8. Extension points
+- Sandbox adapter: Windows Sandbox first; fake adapter for tests.
+- Installer adapter: NSIS first; MSI later.
+- Assertion adapter: file / JSON first; SQLite next; process / UI later.
+- Report formatter: JSON canonical; HTML / JUnit are derived.

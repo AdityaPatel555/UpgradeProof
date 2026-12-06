@@ -20,9 +20,35 @@
           <span class="badge badge-secondary" id="schema-badge">Schema v--</span>
         </div>
       </header>
+
       <section class="panel" aria-live="polite">
-        <h2>Shell Status</h2>
-        <p id="status-message">Initializing Sample Notes shell...</p>
+        <h2>Persisted State</h2>
+        <p id="status-message">Initializing Sample Notes...</p>
+        <p class="meta">
+          State file: <code id="state-file-path">(loading)</code>
+        </p>
+        <p class="meta" id="preferences-summary"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Add Synthetic Note</h2>
+        <form id="add-note-form" class="note-form">
+          <label for="note-folder">Folder</label>
+          <select id="note-folder"></select>
+
+          <label for="note-title">Title</label>
+          <input id="note-title" type="text" required placeholder="Synthetic note title" />
+
+          <label for="note-body">Body</label>
+          <textarea id="note-body" rows="3" placeholder="Synthetic note body"></textarea>
+
+          <button type="submit">Save Note</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Records (<span id="record-count">0</span>)</h2>
+        <ul id="records-list" class="records-list"></ul>
       </section>
     </main>
     <script src="app.js"></script>

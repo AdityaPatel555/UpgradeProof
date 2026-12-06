@@ -1,0 +1,59 @@
+# Node / frontend
+node_modules/
+dist/
+.vite/
+.turbo/
+
+# Rust / Tauri
+target/
+*.pdb
+*.dSYM/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local config and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secrets
+
+# UpgradeProof local data
+.upgradeproof/
+*.db
+*.db-wal
+*.db-shm
+runs/
+artifacts/local/
+reports/local/
+logs/
+*.log
+
+# IDE / OS
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.suo
+*.user
+.DS_Store
+
+# Installer / build artifacts
+*.exe
+*.msi
+*.msix
+*.zip
+*.sig
+*.nsis.zip

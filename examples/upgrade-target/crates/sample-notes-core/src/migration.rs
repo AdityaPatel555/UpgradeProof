@@ -70,6 +70,82 @@ pub fn migrate_v1_to_v2(v1: &StateV1, target_app_version: &str) -> Result<StateV
     Ok(v2)
 }
 
+/// Test-only migration defects used to prove continuity checks detect data regressions.
+#[cfg(any(test, feature = "test-broken-migration"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenMigrationFault {
+    DropLastRecord,
+    CorruptFirstBody,
+    DropFolderLink,
+    BadWordCount,
+}
+
+#[cfg(any(test, feature = "test-broken-migration"))]
+impl BrokenMigrationFault {
+    /// Parses a test fault identifier (`drop-last`, `corrupt-body`, `drop-link`, `bad-word-count`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drop-last" => Ok(Self::DropLastRecord),
+            "corrupt-body" => Ok(Self::CorruptFirstBody),
+            "drop-link" => Ok(Self::DropFolderLink),
+            "bad-word-count" => Ok(Self::BadWordCount),
+            other => Err(format!(
+                "unknown broken migration fault '{other}' (expected drop-last, corrupt-body, drop-link, or bad-word-count)"
+            )),
+        }
+    }
+}
+
+/// Test-only intentionally flawed v1-to-v2 migration that injects `fault`.
+#[cfg(any(test, feature = "test-broken-migration"))]
+pub fn migrate_v1_to_v2_broken(
+    v1: &StateV1,
+    target_app_version: &str,
+    fault: BrokenMigrationFault,
+) -> Result<StateV2, StateError> {
+    let mut v2 = migrate_v1_to_v2(v1, target_app_version)?;
+    match fault {
+        BrokenMigrationFault::DropLastRecord => {
+            if v2.records.pop().is_none() {
+                return Err(StateError::Validation(
+                    "DropLastRecord fault requires at least one v1 record".to_string(),
+                ));
+            }
+        }
+        BrokenMigrationFault::CorruptFirstBody => {
+            let first = v2.records.first_mut().ok_or_else(|| {
+                StateError::Validation(
+                    "CorruptFirstBody fault requires at least one v1 record".to_string(),
+                )
+            })?;
+            first.body = "[corrupted during migration]".to_string();
+        }
+        BrokenMigrationFault::DropFolderLink => {
+            let linked = v2
+                .records
+                .iter_mut()
+                .find(|r| r.folder_id.is_some())
+                .ok_or_else(|| {
+                    StateError::Validation(
+                        "DropFolderLink fault requires at least one record with a folder_id"
+                            .to_string(),
+                    )
+                })?;
+            linked.folder_id = None;
+        }
+        BrokenMigrationFault::BadWordCount => {
+            let first = v2.records.first_mut().ok_or_else(|| {
+                StateError::Validation(
+                    "BadWordCount fault requires at least one v1 record".to_string(),
+                )
+            })?;
+            first.word_count = first.word_count.saturating_add(99);
+        }
+    }
+    v2.validate()?;
+    Ok(v2)
+}
+
 /// Initializes a new v2 state, loads an existing v2 state, or migrates an existing v1 state.
 ///
 /// When migrating from v1, preserves `state.v1.backup.json` before replacing `state.json`.

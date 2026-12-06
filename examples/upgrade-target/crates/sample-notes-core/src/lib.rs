@@ -4,6 +4,7 @@ pub mod fixtures;
 pub mod migration;
 pub mod state;
 pub mod store;
+pub mod verifier;
 
 use serde::{Deserialize, Serialize};
 

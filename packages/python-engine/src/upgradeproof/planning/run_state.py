@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 from types import MappingProxyType
 from typing import Any
 
@@ -17,16 +18,18 @@ from upgradeproof.domain.models import (
     _freeze_json_mapping,
     normalize_sha256,
     parse_utc_timestamp,
+    validate_identifier,
     validate_non_empty_text,
 )
 from upgradeproof.domain.statuses import (
     EXPECTED_VERDICT_BY_TERMINAL_STATUS,
+    AssertionStatus,
     ExecutionMode,
     RunLifecycleStatus,
     TestVerdict,
     evaluate_assertion_verdict,
 )
-from upgradeproof.planning.planner import ExecutionPlan, PlanPhaseName
+from upgradeproof.planning.planner import ExecutionPlan, PlannedAssertion, PlanPhaseName
 
 _PHASE_FOR_OPTIONAL_STATUS: MappingProxyType[RunLifecycleStatus, PlanPhaseName] = MappingProxyType(
     {
@@ -126,6 +129,7 @@ LEGAL_TRANSITIONS: MappingProxyType[RunLifecycleStatus, frozenset[RunLifecycleSt
                 {
                     RunLifecycleStatus.PASSED,
                     RunLifecycleStatus.FAILED,
+                    RunLifecycleStatus.BLOCKED,
                     RunLifecycleStatus.SIMULATED,
                     RunLifecycleStatus.TIMED_OUT,
                     RunLifecycleStatus.CANCELLED,
@@ -253,6 +257,198 @@ def _verdict_to_terminal_status(verdict: TestVerdict) -> RunLifecycleStatus:
     return mapping[verdict]
 
 
+@dataclass(frozen=True, slots=True)
+class _NormalizedAssertions:
+    """Validated and plan-reconciled assertion results for a finalizing run."""
+
+    results: tuple[AssertionResult, ...]
+    missing_required_ids: tuple[str, ...]
+    missing_optional_ids: tuple[str, ...]
+
+
+def _make_synthetic_result_id(assertion_id: str, used_ids: set[str]) -> str:
+    """Builds a deterministic, <=64-char unique AssertionResult id for a missing assertion."""
+    candidate = f"asr_missing_{assertion_id}"
+    if len(candidate) <= 64 and ".." not in candidate and candidate not in used_ids:
+        try:
+            validate_identifier(candidate, field="id")
+            used_ids.add(candidate)
+            return candidate
+        except DomainValidationError:
+            pass
+
+    digest = hashlib.sha256(assertion_id.encode("utf-8")).hexdigest()[:16]
+    base = f"asr_missing_{digest}"
+    if base not in used_ids:
+        used_ids.add(base)
+        return base
+
+    counter = 2
+    while True:
+        numbered = f"asr_missing_{digest[:12]}_{counter}"
+        if numbered not in used_ids:
+            used_ids.add(numbered)
+            return numbered
+        counter += 1
+
+
+def _synthesize_missing_assertion_result(
+    *,
+    run_id: str,
+    planned: PlannedAssertion,
+    used_ids: set[str],
+) -> AssertionResult:
+    """Materializes an explicit ERROR (required) or SKIPPED (optional) result for an unevaluated planned assertion."""
+    result_id = _make_synthetic_result_id(planned.id, used_ids)
+    if planned.required:
+        status = AssertionStatus.ERROR
+        message = (
+            f"Required planned assertion '{planned.id}' ({planned.type.value}) "
+            "was not evaluated; missing result treated as ERROR."
+        )
+    else:
+        status = AssertionStatus.SKIPPED
+        message = (
+            f"Optional planned assertion '{planned.id}' ({planned.type.value}) "
+            "produced no result; recorded as SKIPPED."
+        )
+    return AssertionResult(
+        id=result_id,
+        run_id=run_id,
+        assertion_id=planned.id,
+        status=status,
+        required=planned.required,
+        expected={"evaluated": True, "assertion_type": planned.type.value},
+        observed=None,
+        message=message,
+    )
+
+
+def _validate_and_normalize_assertions(
+    results: Sequence[AssertionResult],
+    *,
+    run_id: str,
+    plan: ExecutionPlan | None,
+) -> _NormalizedAssertions:
+    """Validates supplied results and reconciles them against planned assertions when a plan exists."""
+    if isinstance(results, (str, bytes, bytearray, Mapping)) or not isinstance(results, Sequence):
+        raise DomainValidationError(
+            "results",
+            f"expected sequence of AssertionResult, got {type(results).__name__}",
+            code="INVALID_ASSERTION_RESULTS",
+        )
+
+    planned_by_id: dict[str, PlannedAssertion] = (
+        {planned.id: planned for planned in plan.assertions} if plan is not None else {}
+    )
+
+    seen_result_ids: set[str] = set()
+    by_assertion_id: dict[str, AssertionResult] = {}
+
+    for idx, item in enumerate(results):
+        if not isinstance(item, AssertionResult):
+            raise DomainValidationError(
+                f"results[{idx}]",
+                f"expected AssertionResult, got {type(item).__name__}",
+                code="INVALID_ASSERTION_RESULT_ITEM",
+            )
+        if item.run_id != run_id:
+            raise DomainValidationError(
+                f"results[{idx}].run_id",
+                f"assertion result '{item.id}' belongs to run '{item.run_id}', expected '{run_id}'",
+                code="ASSERTION_RUN_ID_MISMATCH",
+            )
+        if item.id in seen_result_ids:
+            raise DomainValidationError(
+                f"results[{idx}].id",
+                f"duplicate assertion result id '{item.id}'",
+                code="DUPLICATE_ASSERTION_RESULT_ID",
+            )
+        seen_result_ids.add(item.id)
+
+        if item.assertion_id in by_assertion_id:
+            raise DomainValidationError(
+                f"results[{idx}].assertion_id",
+                f"duplicate assertion result for assertion_id '{item.assertion_id}'",
+                code="DUPLICATE_ASSERTION_RESULT",
+            )
+
+        if plan is not None:
+            planned = planned_by_id.get(item.assertion_id)
+            if planned is None:
+                raise DomainValidationError(
+                    f"results[{idx}].assertion_id",
+                    f"assertion_id '{item.assertion_id}' does not exist in execution plan",
+                    code="UNKNOWN_ASSERTION_ID",
+                )
+            if item.required is not planned.required:
+                raise DomainValidationError(
+                    f"results[{idx}].required",
+                    (
+                        f"assertion '{item.assertion_id}' has required={item.required}, "
+                        f"expected required={planned.required} from execution plan"
+                    ),
+                    code="ASSERTION_REQUIRED_MISMATCH",
+                )
+
+        by_assertion_id[item.assertion_id] = item
+
+    if plan is None:
+        return _NormalizedAssertions(
+            results=tuple(results),
+            missing_required_ids=(),
+            missing_optional_ids=(),
+        )
+
+    normalized: list[AssertionResult] = []
+    missing_required: list[str] = []
+    missing_optional: list[str] = []
+    used_ids = set(seen_result_ids)
+
+    for planned in plan.assertions:
+        existing = by_assertion_id.get(planned.id)
+        if existing is not None:
+            normalized.append(existing)
+            continue
+        synthetic = _synthesize_missing_assertion_result(
+            run_id=run_id,
+            planned=planned,
+            used_ids=used_ids,
+        )
+        normalized.append(synthetic)
+        if planned.required:
+            missing_required.append(planned.id)
+        else:
+            missing_optional.append(planned.id)
+
+    return _NormalizedAssertions(
+        results=tuple(normalized),
+        missing_required_ids=tuple(missing_required),
+        missing_optional_ids=tuple(missing_optional),
+    )
+
+
+def _format_missing_assertions_summary(missing_ids: tuple[str, ...]) -> str:
+    """Formats a bounded explanation listing missing required planned assertions."""
+    prefix = "Incomplete assertion evaluation; missing required planned assertion(s): "
+    full = f"{prefix}{', '.join(missing_ids)}."
+    if len(full) <= 2048:
+        return full
+    budget = 2048 - len(prefix) - 32
+    shown: list[str] = []
+    used = 0
+    for assertion_id in missing_ids:
+        sep = 2 if shown else 0
+        if used + sep + len(assertion_id) > budget:
+            break
+        shown.append(assertion_id)
+        used += sep + len(assertion_id)
+    if not shown:
+        return f"{prefix}{len(missing_ids)} assertion(s)."
+    remaining = len(missing_ids) - len(shown)
+    return f"{prefix}{', '.join(shown)} (+{remaining} more)."
+
+
 class RunStateMachine:
     """Explicit state machine managing legal lifecycle transitions, timestamps, and history."""
 
@@ -267,6 +463,8 @@ class RunStateMachine:
         if not isinstance(run, TestRun):
             raise DomainValidationError("run", f"expected TestRun, got {type(run).__name__}")
         if plan is not None:
+            if not isinstance(plan, ExecutionPlan):
+                raise DomainValidationError("plan", f"expected ExecutionPlan, got {type(plan).__name__}")
             if plan.run_id != run.id:
                 raise DomainValidationError(
                     "plan.run_id",
@@ -277,10 +475,20 @@ class RunStateMachine:
                     "plan.execution_mode",
                     f"plan execution_mode '{plan.execution_mode.value}' does not match run '{run.execution_mode.value}'",
                 )
+            seen_planned_ids: set[str] = set()
+            for idx, planned in enumerate(plan.assertions):
+                if planned.id in seen_planned_ids:
+                    raise DomainValidationError(
+                        f"plan.assertions[{idx}].id",
+                        f"duplicate planned assertion id '{planned.id}'",
+                        code="DUPLICATE_PLANNED_ASSERTION_ID",
+                    )
+                seen_planned_ids.add(planned.id)
 
         self._run = run
         self._plan = plan
         self._summary: RunSummary | None = None
+        self._assertion_results: tuple[AssertionResult, ...] = ()
 
         if history is None:
             initial_record = TransitionRecord(
@@ -387,8 +595,16 @@ class RunStateMachine:
         return tuple(self._events)
 
     @property
+    def plan(self) -> ExecutionPlan | None:
+        return self._plan
+
+    @property
     def summary(self) -> RunSummary | None:
         return self._summary
+
+    @property
+    def assertion_results(self) -> tuple[AssertionResult, ...]:
+        return self._assertion_results
 
     def _build_event_payload(self, record: TransitionRecord) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -625,13 +841,12 @@ class RunStateMachine:
         occurred_at: datetime | str,
         manifest_sha256: str | None = None,
     ) -> TestRun:
-        """Finalizes a `COLLECTING_EVIDENCE` run using central R-07-safe verdict rules."""
-        for item in results:
-            if item.run_id != self._run.id:
-                raise DomainValidationError(
-                    "results",
-                    f"assertion result '{item.id}' belongs to run '{item.run_id}', expected '{self._run.id}'",
-                )
+        """Finalizes a `COLLECTING_EVIDENCE` run against plan completeness and R-07 rules."""
+        normalized = _validate_and_normalize_assertions(
+            results,
+            run_id=self._run.id,
+            plan=self._plan,
+        )
 
         if self._run.status is not RunLifecycleStatus.COLLECTING_EVIDENCE:
             raise IllegalStateTransitionError(
@@ -640,15 +855,31 @@ class RunStateMachine:
                 reason="cannot finalize run assertions outside COLLECTING_EVIDENCE",
             )
 
-        verdict = evaluate_assertion_verdict(results, execution_mode=self._run.execution_mode)
+        if normalized.missing_required_ids or (self._plan is not None and not normalized.results):
+            verdict = TestVerdict.ERROR
+        else:
+            verdict = evaluate_assertion_verdict(
+                normalized.results,
+                execution_mode=self._run.execution_mode,
+            )
+
         target_status = _verdict_to_terminal_status(verdict)
-        summary = RunSummary.from_assertion_results(results)
+        summary = RunSummary.from_assertion_results(normalized.results)
 
         error_code: str | None = None
         error_summary: str | None = None
+        reason = f"completed with verdict {verdict.value}"
         if target_status is RunLifecycleStatus.INFRASTRUCTURE_ERROR:
-            error_code = "ASSERTION_EVALUATION_ERROR"
-            error_summary = "Required assertion errored, was skipped, or no assertions were evaluated."
+            if normalized.missing_required_ids:
+                error_code = "INCOMPLETE_ASSERTION_EVALUATION"
+                error_summary = _format_missing_assertions_summary(normalized.missing_required_ids)
+                reason = (
+                    f"incomplete assertion evaluation: {len(normalized.missing_required_ids)} "
+                    "required planned assertion(s) missing"
+                )
+            else:
+                error_code = "ASSERTION_EVALUATION_ERROR"
+                error_summary = "Required assertion errored, was skipped, or no assertions were evaluated."
         elif target_status is RunLifecycleStatus.BLOCKED:
             error_code = "ASSERTION_BLOCKED"
             error_summary = "One or more required assertions were blocked."
@@ -656,14 +887,24 @@ class RunStateMachine:
             error_code = "CONTINUITY_ASSERTION_FAILED"
             error_summary = f"{summary.required_failed} required assertion(s) failed."
 
+        metadata: dict[str, Any] = {
+            "summary": summary.to_dict(),
+            "assertion_ids": [item.assertion_id for item in normalized.results],
+        }
+        if self._plan is not None:
+            metadata["plan_sha256"] = self._plan.plan_sha256
+            metadata["missing_required_assertion_ids"] = list(normalized.missing_required_ids)
+            metadata["missing_optional_assertion_ids"] = list(normalized.missing_optional_ids)
+
         updated = self.transition(
             target_status,
             occurred_at=occurred_at,
-            reason=f"completed with verdict {verdict.value}",
+            reason=reason,
             error_code=error_code,
             error_summary=error_summary,
             manifest_sha256=manifest_sha256,
-            metadata={"summary": summary.to_dict()},
+            metadata=metadata,
         )
         self._summary = summary
+        self._assertion_results = normalized.results
         return updated

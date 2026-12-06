@@ -30,3 +30,10 @@ Global run timeout, per-step timeout, stdout / stderr bytes, artifact count / to
 
 ## Retry
 Do not retry a failed installer / migration automatically. A user rerun gets a new isolated guest and immutable run record.
+
+## Assertion completeness
+When an `ExecutionPlan` is attached to a run, finalization (`COLLECTING_EVIDENCE`) reconciles supplied `AssertionResult` records against the complete authoritative set of `ExecutionPlan.assertions` matched by `assertion_id`:
+- Results belonging to another `run_id`, duplicate result `id` or `assertion_id` entries, unknown `assertion_id` entries absent from the plan, and `required` flag mismatches against the plan are rejected with structured validation errors without mutating run state, transition history, or emitted events.
+- Every required planned assertion must produce a result. Missing required assertions are materialized explicitly as `ERROR` and resolve the run to `INFRASTRUCTURE_ERROR` / `ERROR` (never `PASS`), with missing assertion IDs surfaced in `error_summary`, normalized assertion evidence, and `RunSummary`.
+- Missing optional planned assertions are materialized explicitly as `SKIPPED` so optional checks remain visible in normalized assertion results and `RunSummary` counts.
+- Empty assertion sets never produce `PASS`; `SIMULATED` runs never produce `PASS`; runs finalized without a plan preserve central R-07 safety rules.

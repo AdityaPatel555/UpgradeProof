@@ -1,6 +1,7 @@
 //! Core domain types, persisted state models, and atomic store for `Sample Notes`.
 
 pub mod fixtures;
+pub mod migration;
 pub mod state;
 pub mod store;
 

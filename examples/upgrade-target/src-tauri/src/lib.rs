@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sample_notes_core::state::{PersistedState, StateV2};
+use sample_notes_core::migration::init_or_load_v2_with_migration;
+use sample_notes_core::state::PersistedState;
 use sample_notes_core::store::{
-    init_or_load_v1, load_any_state, save_state_v1_atomic, save_state_v2_atomic, state_file_path,
+    init_or_load_v1, save_state_v1_atomic, save_state_v2_atomic, state_file_path,
 };
 use sample_notes_core::AppIdentity;
 use serde::Serialize;
@@ -73,13 +74,9 @@ fn init_or_load_for_release(
         return Ok(PersistedState::V1(state));
     }
 
-    let path = state_file_path(state_dir);
-    if !path.exists() {
-        let v2 = StateV2::empty_default(app_version);
-        save_state_v2_atomic(state_dir, &v2).map_err(|err| err.to_string())?;
-        return Ok(PersistedState::V2(v2));
-    }
-    load_any_state(state_dir).map_err(|err| err.to_string())
+    let migrated_or_loaded =
+        init_or_load_v2_with_migration(state_dir, app_version).map_err(|err| err.to_string())?;
+    Ok(PersistedState::V2(migrated_or_loaded))
 }
 
 /// Returns the running release identity and state schema version to the UI.

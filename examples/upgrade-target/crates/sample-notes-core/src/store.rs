@@ -55,6 +55,12 @@ pub fn save_state_v1_atomic(state_dir: &Path, state: &StateV1) -> Result<PathBuf
     write_json_atomic(&state_file_path(state_dir), state)
 }
 
+/// Atomically writes a pre-migration v1 backup snapshot to `state_dir/state.v1.backup.json`.
+pub fn save_v1_backup_atomic(state_dir: &Path, state: &StateV1) -> Result<PathBuf, StateError> {
+    state.validate()?;
+    write_json_atomic(&v1_backup_file_path(state_dir), state)
+}
+
 /// Atomically writes `StateV2` as pretty JSON to `state_dir/state.json`.
 pub fn save_state_v2_atomic(state_dir: &Path, state: &StateV2) -> Result<PathBuf, StateError> {
     state.validate()?;

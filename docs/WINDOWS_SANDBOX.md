@@ -48,22 +48,36 @@ Validate exact WSB elements and compatibility against current official Microsoft
 
 ## Per-run staging layout
 
+Canonical per-run staging tree (full layout across `UP-024`–`UP-028`):
+
 ```text
 %LOCALAPPDATA%/UpgradeProof/runs/<run-id>/
-├── input/                 # guest read-only mapping
-│   ├── manifest.json
+├── input/                 # guest read-only mapping (UP-024 creates root, artifacts/, scripts/)
+│   ├── manifest.json      # staged later by UP-026
 │   ├── artifacts/
-│   ├── contract.snapshot.json
+│   ├── contract.snapshot.json  # staged later by UP-026
 │   └── scripts/
-├── output/                # guest write mapping, unique and empty
-│   ├── guest-result.json
+├── output/                # guest write mapping, unique and empty at UP-024 preparation
+│   ├── guest-result.json  # written inside guest during UP-026 / UP-027
 │   ├── logs/
 │   └── evidence/
-├── sandbox.wsb
-└── host-run.json
+├── sandbox.wsb            # generated later by UP-025
+└── host-run.json          # written later by host lifecycle adapter
 ```
 
 Never map the parent app-data directory, home directory, source repo or drive root.
+
+### Host staging manager (`UP-024`)
+
+Rust host staging lives in the standalone library crate `upgradeproof-host` (`packages/host/`), kept separate from `examples/upgrade-target/` and without a Tauri dependency. It never launches Windows Sandbox, executes target code, accesses the network, spawns subprocesses, or reads/parses guest output.
+
+- **Provisioned layout & injected root:** `StagingManager::new(StagingConfig)` accepts an explicit `app_data_root` (so tests run in temporary directories without touching a user profile) and owns `<app-data-root>/UpgradeProof/runs/`. `StagingManager::prepare_run(run_id)` creates `<run-id>/`, `input/artifacts/`, `input/scripts/`, and an empty `output/` directory without writing placeholder manifests, `.wsb` files, or host/guest records.
+- **Run ID & root validation:** `validate_run_id()` aligns with UpgradeProof domain IDs (`2..=64` ASCII `[A-Za-z0-9][A-Za-z0-9._-]`, rejecting `..`, separators, drive/UNC/device/ADS syntax, control chars, trailing dots/spaces, and Windows reserved device names `CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) without silently rewriting IDs. Root validation requires an absolute local filesystem drive root (rejecting UNC, `//`, `\\?\`, `\\.\`, and remote drives via `GetDriveTypeW`), walks existing ancestors for symlinks/NTFS junctions/`FILE_ATTRIBUTE_REPARSE_POINT`, canonicalizes to standard local paths, and records directory identities (`(volume_serial, file_index)` on Windows via `GetFileInformationByHandle` + `GetFinalPathNameByHandleW`; `(dev, ino)` on Unix) so unexpected root replacement fails closed (`RootChanged`).
+- **Atomic run creation & rollback:** `prepare_run()` creates `<run-id>/` atomically with `fs::create_dir` (returning `RunAlreadyExists` on duplicate IDs without overwriting or reusing existing runs), verifies strict canonical containment for every created directory, confirms `output/` is empty, and rolls back only directories created by that call if a partial step fails.
+- **Confined relative-path helpers:** `StagingManager::resolve_input_path()`, `StagingManager::resolve_output_path()`, and `resolve_confined_path()` enforce UP-012-equivalent lexical rules independently in Rust and inspect each existing component for symlinks/junctions/reparse points so paths resolve strictly inside `input/` or `output/`.
+- **Quiescent-only confined cleanup:** `PreparedStaging` never auto-deletes on `Drop`. Cleanup (`cleanup_run()` / `cleanup_run_with_state()`) requires `GuestQuiescenceState::NeverStarted` or `StoppedQuiescent` and rejects `RunningOrWriting` and `Unknown` (`RunNotQuiescent`). Cleanup revalidates canonical root identity, refuses reparse-replaced boundary roots (`run_root`, `input`, `output`), never deletes parents or sibling runs, and never follows symlinks/junctions/reparse points inside a run (`ReparseCleanupPolicy::UnlinkWithoutTraversing` removes only the link entry itself and reports it in `CleanupReport`; `FailClosed` aborts immediately).
+- **Trust boundary & remaining TOCTOU limits:** `GuestQuiescenceState` enforces host state discipline rather than an OS kernel lock; `UP-027` is responsible for genuinely confirming Sandbox process/job termination before marking `StoppedQuiescent`. While root-identity handle checks detect root swaps, relative-path checks remain pre-open rather than race-free handle-pinned traversal (`openat`/handle-relative resolution), so `input/`/`output/` inspection and cleanup must only occur while host-controlled and quiescent.
+- **API handoff (`UP-025`–`UP-028`):** `UP-025` reads `PreparedStaging.{run_root, input_root, output_root}` to generate `sandbox.wsb`; `UP-026` populates `input/` via `resolve_input_path()` / `input_artifacts_root()` / `input_scripts_root()`; `UP-027` drives `mark_guest_running()`, `mark_guest_unknown()`, `mark_guest_stopped_quiescent()`, and `cleanup_run()`; `UP-028` collects `output_root` only after `StoppedQuiescent` is confirmed.
 
 ## Guest bootstrap
 1. Validate folders and manifest hash.

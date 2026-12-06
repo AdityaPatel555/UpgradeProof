@@ -53,6 +53,11 @@ Project / release screens, contract feedback, preflight, run timeline, result / 
 - `UNKNOWN` is never treated as `AVAILABLE`, and callers cannot override derived readiness status.
 - Pure readiness modeling/aggregation is decoupled from `UP-023` host detection (`upgradeproof.preflight.windows`: `WindowsPreflightDetector` / `inspect_windows_preflight()`), which inspects Windows version/build (enforcing UpgradeProof's Windows 11 policy while distinguishing Windows 10 1903+ Sandbox platform documentation), normalized edition, WOW64-independent native architecture (`AMD64` / Windows 11 `22H2+` `ARM64`), `Containers-DisposableClientVM`, virtualization extensions/firmware/hypervisor/VM ambiguity, and memory/CPU/storage thresholds via strictly read-only, bounded, sanitized probes without executing on import, creating staging directories, enabling features, requesting elevation, or starting Windows Sandbox.
 
+### Host staging boundary (`UP-024`)
+- `upgradeproof-host` (`packages/host/`) is a standalone, zero-runtime-dependency Rust library (independent of `examples/upgrade-target/` and Tauri) owning host-side per-run staging under `<app-data-root>/UpgradeProof/runs/<run-id>/` (`input/artifacts/`, `input/scripts/`, and empty `output/`).
+- `StagingManager` rejects UNC, NT device/verbatim, remote-drive, and symlink/junction/reparse-point roots, tracks canonical directory identity (`RootChanged` fail-closed detection), validates `run_id` strictly without rewriting, creates each run atomically with rollback of only newly created directories on partial failure, and confines relative paths inside `input/` and `output/`.
+- `PreparedStaging` does not auto-clean on `Drop`; destructive cleanup rejects `GuestQuiescenceState::RunningOrWriting` and `Unknown`, requires `NeverStarted` or host-confirmed `StoppedQuiescent`, never follows symlinks/junctions/reparse points, and leaves `.wsb` emission (`UP-025`), guest staging (`UP-026`), Sandbox lifecycle (`UP-027`), and untrusted output collection (`UP-028`) to their dedicated tasks.
+
 ### Guest runner
 - Verify staged manifest and file hashes.
 - Execute declared steps inside guest.

@@ -37,3 +37,10 @@ When an `ExecutionPlan` is attached to a run, finalization (`COLLECTING_EVIDENCE
 - Every required planned assertion must produce a result. Missing required assertions are materialized explicitly as `ERROR` and resolve the run to `INFRASTRUCTURE_ERROR` / `ERROR` (never `PASS`), with missing assertion IDs surfaced in `error_summary`, normalized assertion evidence, and `RunSummary`.
 - Missing optional planned assertions are materialized explicitly as `SKIPPED` so optional checks remain visible in normalized assertion results and `RunSummary` counts.
 - Empty assertion sets never produce `PASS`; `SIMULATED` runs never produce `PASS`; runs finalized without a plan preserve central R-07 safety rules.
+
+## History and event reconstruction
+When reconstructing a `RunStateMachine` from persisted state:
+- Supplied `history` must be non-empty, rooted at `CREATED` (`sequence=1`, `from_status=None`), have contiguous sequence numbers, form a continuous `from_status` → `to_status` chain where every step is legal under `LEGAL_TRANSITIONS`, `execution_mode`, and any attached `ExecutionPlan`, keep monotonically non-decreasing UTC timestamps, contain no transitions past a terminal state, and agree with `TestRun.status`, `TestRun.verdict`, and terminal `TestRun.finished_at`.
+- When `history` is supplied and `events` is omitted, one deterministic `RunEvent` is reconstructed for every history record preserving sequence, UTC timestamp, event type, and payload.
+- When `events` is supplied, `history` must also be supplied, and every event must match its corresponding history record one-to-one in `run_id`, contiguous `sequence`, timestamp, derived `event_type`, and payload (`status`, `execution_mode`, `from_status`, `verdict`, `error_code`, and optional `reason`/`metadata`).
+- When reconstructing a non-`CREATED` `TestRun` snapshot with `history=None`, `RunStateMachine` records an explicit `SNAPSHOT_CHECKPOINT` (`has_complete_history=False`, `is_checkpoint=True`, event type `run.checkpoint_reconstructed`) rather than fabricating an audit trail or emitting a false `run.completed` event.

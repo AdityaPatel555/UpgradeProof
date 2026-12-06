@@ -1,4 +1,4 @@
-"""Exhaustive transition, cancellation, interruption, and verdict tests for RunStateMachine (UP-015 / UP-015A)."""
+"""Exhaustive transition, cancellation, interruption, reconstruction, and verdict tests for RunStateMachine (UP-015 / UP-015A / UP-015B)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from upgradeproof.domain import (
     AssertionStatus,
     DomainValidationError,
     ExecutionMode,
+    RunEvent,
     RunLifecycleStatus,
     TestRun,
     TestVerdict,
@@ -25,7 +26,9 @@ from upgradeproof.planning import (
     ExecutionPlan,
     IllegalStateTransitionError,
     PlanPhaseName,
+    ReconstructionMode,
     RunStateMachine,
+    TransitionRecord,
     allowed_transitions,
     build_execution_plan,
 )
@@ -1108,3 +1111,486 @@ def test_long_missing_assertion_id_and_synthetic_id_collision_remain_valid() -> 
             plan=replace(bad_plan, run_id="run_01JBADPLAN"),
         )
     assert dup_plan_exc.value.code == "DUPLICATE_PLANNED_ASSERTION_ID"
+
+
+def test_reconstructs_full_event_sequence_and_payloads_from_persisted_history() -> None:
+    run_id = "run_01JRECON"
+    sm, plan, next_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=run_id,
+    )
+    results = [
+        _result_for(run_id, a.id, status=AssertionStatus.PASS, required=True)
+        for a in plan.assertions
+    ]
+    sm.complete_with_assertions(results, occurred_at=_ts(next_sec), manifest_sha256="c" * 64)
+    assert len(sm.history) == 12
+    assert len(sm.events) == 12
+
+    caller_history = list(sm.history)
+    reconstructed = RunStateMachine.from_persisted(
+        sm.run,
+        plan=plan,
+        history=caller_history,
+        events=None,
+    )
+    # Mutating caller's list after reconstruction must not alter the machine.
+    caller_history.pop()
+
+    assert reconstructed.reconstruction_mode is ReconstructionMode.VERIFIED_HISTORY
+    assert reconstructed.has_complete_history is True
+    assert reconstructed.is_terminal is True
+    assert reconstructed.history == sm.history
+    assert len(reconstructed.events) == len(sm.history)
+    assert reconstructed.events == sm.events
+    assert [e.sequence for e in reconstructed.events] == list(range(1, 13))
+    assert reconstructed.events[0].event_type == "run.created"
+    assert reconstructed.events[1].event_type == "run.phase_changed"
+    assert reconstructed.events[-1].event_type == "run.completed"
+    assert reconstructed.events[-1].payload["verdict"] == "PASS"
+    assert reconstructed.events[-1].payload["from_status"] == "COLLECTING_EVIDENCE"
+    assert reconstructed.events[-1].payload["metadata"]["summary"]["required_passed"] == 4
+
+    # Error terminal run also preserves error_code, reason, and event_type across full reconstruction.
+    err_run_id = "run_01JRECONERR"
+    sm_err, err_plan, err_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=err_run_id,
+    )
+    sm_err.fail_infrastructure(
+        occurred_at=_ts(err_sec),
+        reason="Guest artifact hash mismatch",
+        error_code="ARTIFACT_REJECTED",
+    )
+    reconstructed_err = RunStateMachine.from_persisted(
+        sm_err.run,
+        plan=err_plan,
+        history=sm_err.history,
+    )
+    assert reconstructed_err.events == sm_err.events
+    assert reconstructed_err.events[-1].event_type == "run.failed"
+    assert reconstructed_err.events[-1].payload["error_code"] == "ARTIFACT_REJECTED"
+    assert reconstructed_err.events[-1].payload["reason"] == "Guest artifact hash mismatch"
+
+
+def test_reconstructs_events_preserving_exact_sequences_and_non_utc_timestamps() -> None:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    t0_ist = T0.astimezone(ist)
+    t1_ist = _ts(15).astimezone(ist)
+    run = TestRun(
+        id="run_01JTZ",
+        project_id="proj_sample",
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        status=RunLifecycleStatus.STAGING,
+        verdict=None,
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+    )
+    history = [
+        TransitionRecord(
+            sequence=1,
+            from_status=None,
+            to_status=RunLifecycleStatus.CREATED,
+            occurred_at=t0_ist,
+            reason="run created",
+            metadata={"execution_mode": ExecutionMode.SANDBOX.value},
+        ),
+        TransitionRecord(
+            sequence=2,
+            from_status=RunLifecycleStatus.CREATED,
+            to_status=RunLifecycleStatus.VALIDATING,
+            occurred_at=t1_ist,
+            reason="validate inputs",
+        ),
+        TransitionRecord(
+            sequence=3,
+            from_status=RunLifecycleStatus.VALIDATING,
+            to_status=RunLifecycleStatus.STAGING,
+            occurred_at=t1_ist,  # equal consecutive timestamp allowed
+            reason="stage inputs",
+        ),
+    ]
+    sm = RunStateMachine.from_persisted(run, history=history)
+    assert [r.sequence for r in sm.history] == [1, 2, 3]
+    assert [e.sequence for e in sm.events] == [1, 2, 3]
+    assert sm.events[0].occurred_at == T0
+    assert sm.events[1].occurred_at == _ts(15)
+    assert sm.events[2].occurred_at == _ts(15)
+    assert [e.id for e in sm.events] == [
+        "evt_run_01JTZ_0001",
+        "evt_run_01JTZ_0002",
+        "evt_run_01JTZ_0003",
+    ]
+
+
+def test_history_validation_rejects_malformed_sequences_chains_transitions_and_timestamps() -> None:
+    run_id = "run_01JBADHIST"
+    sm, plan, next_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=run_id,
+    )
+    results = [
+        _result_for(run_id, a.id, status=AssertionStatus.PASS, required=True)
+        for a in plan.assertions
+    ]
+    sm.complete_with_assertions(results, occurred_at=_ts(next_sec))
+    base_history = list(sm.history)
+
+    # 1. Empty history rejected.
+    with pytest.raises(DomainValidationError) as exc_empty:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=[])
+    assert exc_empty.value.code == "EMPTY_TRANSITION_HISTORY"
+
+    # 2. Non-contiguous sequence numbers rejected.
+    gap_history = list(base_history)
+    gap_history[2] = replace(gap_history[2], sequence=99)
+    with pytest.raises(DomainValidationError) as exc_gap:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=gap_history)
+    assert exc_gap.value.code == "NON_CONTIGUOUS_SEQUENCE"
+
+    start_at_two = [replace(r, sequence=r.sequence + 1) for r in base_history]
+    with pytest.raises(DomainValidationError) as exc_seq2:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=start_at_two)
+    assert exc_seq2.value.code == "NON_CONTIGUOUS_SEQUENCE"
+
+    # 3. Invalid first history record rejected (non-CREATED, non-None from_status, verdict on CREATED, checkpoint, pre-start).
+    bad_first_status = list(base_history)
+    bad_first_status[0] = replace(bad_first_status[0], to_status=RunLifecycleStatus.VALIDATING)
+    with pytest.raises(DomainValidationError) as exc_first_status:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_first_status)
+    assert exc_first_status.value.code == "INVALID_INITIAL_HISTORY_RECORD"
+
+    bad_first_from = list(base_history)
+    bad_first_from[0] = replace(bad_first_from[0], from_status=RunLifecycleStatus.CREATED)
+    with pytest.raises(DomainValidationError) as exc_first_from:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_first_from)
+    assert exc_first_from.value.code == "INVALID_INITIAL_HISTORY_RECORD"
+
+    bad_first_verdict = list(base_history)
+    bad_first_verdict[0] = replace(bad_first_verdict[0], verdict=TestVerdict.PASS)
+    with pytest.raises(DomainValidationError):
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_first_verdict)
+
+    bad_first_checkpoint = list(base_history)
+    bad_first_checkpoint[0] = replace(bad_first_checkpoint[0], is_checkpoint=True)
+    with pytest.raises(DomainValidationError) as exc_chk:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_first_checkpoint)
+    assert exc_chk.value.code == "CHECKPOINT_IN_HISTORY"
+
+    bad_first_ts = list(base_history)
+    bad_first_ts[0] = replace(bad_first_ts[0], occurred_at=_ts(-5))
+    with pytest.raises(DomainValidationError) as exc_prestart:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_first_ts)
+    assert exc_prestart.value.code == "HISTORY_TIMESTAMP_PRECEDES_START"
+
+    # 4. Broken from_status -> to_status chain rejected.
+    broken_chain = list(base_history)
+    broken_chain[3] = replace(broken_chain[3], from_status=RunLifecycleStatus.VALIDATING)
+    with pytest.raises(DomainValidationError) as exc_chain:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=broken_chain)
+    assert exc_chain.value.code == "BROKEN_TRANSITION_CHAIN"
+
+    # 5. Illegal intermediate lifecycle transition rejected (both general and plan-restricted).
+    illegal_skip = [
+        base_history[0],
+        TransitionRecord(
+            sequence=2,
+            from_status=RunLifecycleStatus.CREATED,
+            to_status=RunLifecycleStatus.UPGRADING,
+            occurred_at=_ts(10),
+        ),
+    ]
+    illegal_run = _make_run_in_state(RunLifecycleStatus.UPGRADING)
+    with pytest.raises(DomainValidationError) as exc_illegal:
+        RunStateMachine.from_persisted(illegal_run, history=illegal_skip)
+    assert exc_illegal.value.code == "ILLEGAL_HISTORY_TRANSITION"
+
+    # Plan without SEED_FIXTURES rejects SEEDING_FIXTURES in history.
+    min_plan = _load_plan("fixtures/valid/minimal-three-steps.json", run_id="run_01JMINHIST")
+    min_run = TestRun(
+        id="run_01JMINHIST",
+        project_id=min_plan.project_id,
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        status=RunLifecycleStatus.SEEDING_FIXTURES,
+        verdict=None,
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+    )
+    min_seed_history = [
+        TransitionRecord(1, None, RunLifecycleStatus.CREATED, _ts(0)),
+        TransitionRecord(2, RunLifecycleStatus.CREATED, RunLifecycleStatus.VALIDATING, _ts(10)),
+        TransitionRecord(3, RunLifecycleStatus.VALIDATING, RunLifecycleStatus.STAGING, _ts(20)),
+        TransitionRecord(4, RunLifecycleStatus.STAGING, RunLifecycleStatus.STARTING_SANDBOX, _ts(30)),
+        TransitionRecord(5, RunLifecycleStatus.STARTING_SANDBOX, RunLifecycleStatus.GUEST_BOOTSTRAP, _ts(40)),
+        TransitionRecord(6, RunLifecycleStatus.GUEST_BOOTSTRAP, RunLifecycleStatus.INSTALLING_BASELINE, _ts(50)),
+        TransitionRecord(7, RunLifecycleStatus.INSTALLING_BASELINE, RunLifecycleStatus.SEEDING_FIXTURES, _ts(60)),
+    ]
+    with pytest.raises(DomainValidationError) as exc_plan_illegal:
+        RunStateMachine.from_persisted(min_run, plan=min_plan, history=min_seed_history)
+    assert exc_plan_illegal.value.code == "ILLEGAL_HISTORY_TRANSITION"
+
+    # Transition after terminal state rejected.
+    after_terminal = [
+        *base_history,
+        TransitionRecord(
+            sequence=len(base_history) + 1,
+            from_status=RunLifecycleStatus.PASSED,
+            to_status=RunLifecycleStatus.FAILED,
+            occurred_at=_ts(next_sec + 10),
+            verdict=TestVerdict.FAIL,
+        ),
+    ]
+    with pytest.raises(DomainValidationError) as exc_after_term:
+        RunStateMachine.from_persisted(
+            replace(sm.run, status=RunLifecycleStatus.FAILED, verdict=TestVerdict.FAIL, finished_at=_ts(next_sec + 10)),
+            plan=plan,
+            history=after_terminal,
+        )
+    assert exc_after_term.value.code == "TRANSITION_AFTER_TERMINAL"
+
+    # 6. Backwards timestamps rejected.
+    backwards_ts = list(base_history)
+    backwards_ts[4] = replace(backwards_ts[4], occurred_at=_ts(15))
+    with pytest.raises(DomainValidationError) as exc_backwards:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=backwards_ts)
+    assert exc_backwards.value.code == "NON_MONOTONIC_TIMESTAMP"
+
+    # 7. History whose final status differs from TestRun.status rejected.
+    with pytest.raises(DomainValidationError) as exc_status_mismatch:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history[:-1])
+    assert exc_status_mismatch.value.code == "HISTORY_STATUS_MISMATCH"
+
+    # 8. Inconsistent terminal verdict or finished_at rejected.
+    with pytest.raises(DomainValidationError) as exc_finished_mismatch:
+        RunStateMachine.from_persisted(
+            replace(sm.run, finished_at=_ts(next_sec + 30)),
+            plan=plan,
+            history=base_history,
+        )
+    assert exc_finished_mismatch.value.code == "HISTORY_TIMESTAMP_MISMATCH"
+
+    bad_verdict_history = list(base_history)
+    bad_verdict_history[-1] = replace(bad_verdict_history[-1], verdict=TestVerdict.FAIL)
+    with pytest.raises(DomainValidationError):
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=bad_verdict_history)
+
+    # Original caller snapshot list was never mutated by rejected validations.
+    assert base_history == list(sm.history)
+
+
+def test_event_validation_rejects_foreign_duplicate_reordered_missing_and_mismatched_events() -> None:
+    run_id = "run_01JBADEVT"
+    sm, plan, next_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=run_id,
+    )
+    results = [
+        _result_for(run_id, a.id, status=AssertionStatus.PASS, required=True)
+        for a in plan.assertions
+    ]
+    sm.complete_with_assertions(results, occurred_at=_ts(next_sec))
+    base_history = list(sm.history)
+    base_events = list(sm.events)
+
+    # Valid round-trip succeeds and defensively copies caller lists.
+    valid_sm = RunStateMachine.from_persisted(
+        sm.run,
+        plan=plan,
+        history=base_history,
+        events=base_events,
+    )
+    assert valid_sm.events == sm.events
+    assert valid_sm.history == sm.history
+
+    # 1. Event belonging to another run rejected.
+    foreign_events = list(base_events)
+    foreign_events[0] = replace(foreign_events[0], run_id="run_OTHER")
+    with pytest.raises(DomainValidationError) as exc_foreign:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=foreign_events)
+    assert exc_foreign.value.code == "EVENT_RUN_ID_MISMATCH"
+
+    # 2. Duplicate event id rejected.
+    dup_id_events = list(base_events)
+    dup_id_events[1] = replace(dup_id_events[1], id=dup_id_events[0].id)
+    with pytest.raises(DomainValidationError) as exc_dup_id:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=dup_id_events)
+    assert exc_dup_id.value.code == "DUPLICATE_EVENT_ID"
+
+    # 3. Duplicate event sequence rejected.
+    dup_seq_events = list(base_events)
+    dup_seq_events[1] = replace(dup_seq_events[1], sequence=1)
+    with pytest.raises(DomainValidationError) as exc_dup_seq:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=dup_seq_events)
+    assert exc_dup_seq.value.code == "DUPLICATE_EVENT_SEQUENCE"
+
+    # 4. Reordered events rejected.
+    reordered_events = list(base_events)
+    reordered_events[0], reordered_events[1] = reordered_events[1], reordered_events[0]
+    with pytest.raises(DomainValidationError) as exc_reordered:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=reordered_events)
+    assert exc_reordered.value.code == "EVENT_SEQUENCE_MISMATCH"
+
+    # 5. Missing or extra events rejected.
+    with pytest.raises(DomainValidationError) as exc_missing:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=base_events[:-1])
+    assert exc_missing.value.code == "EVENT_HISTORY_COUNT_MISMATCH"
+
+    with pytest.raises(DomainValidationError) as exc_extra:
+        RunStateMachine.from_persisted(
+            sm.run,
+            plan=plan,
+            history=base_history,
+            events=[*base_events, base_events[-1]],
+        )
+    assert exc_extra.value.code == "EVENT_HISTORY_COUNT_MISMATCH"
+
+    # 6. Timestamp and event_type mismatches rejected.
+    bad_ts_events = list(base_events)
+    bad_ts_events[2] = replace(bad_ts_events[2], occurred_at=_ts(next_sec + 5))
+    with pytest.raises(DomainValidationError) as exc_ts:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=bad_ts_events)
+    assert exc_ts.value.code == "EVENT_TIMESTAMP_MISMATCH"
+
+    bad_type_events = list(base_events)
+    bad_type_events[-1] = replace(bad_type_events[-1], event_type="run.phase_changed")
+    with pytest.raises(DomainValidationError) as exc_type:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=bad_type_events)
+    assert exc_type.value.code == "EVENT_TYPE_MISMATCH"
+
+    # 7. Event payload mismatches (status, execution_mode, from_status, verdict, metadata) rejected.
+    for mutated_payload in (
+        {**dict(base_events[-1].payload), "status": "FAILED"},
+        {**dict(base_events[-1].payload), "execution_mode": "simulated"},
+        {**dict(base_events[-1].payload), "from_status": "VERIFYING"},
+        {**dict(base_events[-1].payload), "verdict": "FAIL"},
+        {**dict(base_events[-1].payload), "reason": "tampered reason"},
+        {**dict(base_events[-1].payload), "metadata": {"tampered": True}},
+        {**dict(base_events[-1].payload), "checkpoint": True},
+    ):
+        tampered_events = list(base_events)
+        tampered_events[-1] = replace(tampered_events[-1], payload=mutated_payload)
+        with pytest.raises(DomainValidationError) as exc_payload:
+            RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=tampered_events)
+        assert exc_payload.value.code == "EVENT_PAYLOAD_MISMATCH"
+
+    # 8. Supplying events without history is rejected.
+    with pytest.raises(DomainValidationError) as exc_no_hist:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=None, events=base_events)
+    assert exc_no_hist.value.code == "EVENTS_WITHOUT_HISTORY"
+
+
+def test_snapshot_reconstruction_without_history_uses_explicit_checkpoint_without_false_completion_event() -> None:
+    # Terminal runs reconstructed from snapshot alone must NOT emit run.completed / run.failed.
+    for terminal_status in TERMINAL_RUN_STATUSES:
+        mode = (
+            ExecutionMode.SIMULATED
+            if terminal_status is RunLifecycleStatus.SIMULATED
+            else ExecutionMode.SANDBOX
+        )
+        persisted = _make_run_in_state(terminal_status, execution_mode=mode)
+        sm = RunStateMachine.from_persisted(persisted)
+
+        assert sm.reconstruction_mode is ReconstructionMode.SNAPSHOT_CHECKPOINT
+        assert sm.has_complete_history is False
+        assert sm.is_terminal is True
+        assert len(sm.history) == 1
+        assert sm.history[0].is_checkpoint is True
+        assert sm.history[0].from_status is None
+        assert sm.history[0].to_status is terminal_status
+        assert sm.history[0].metadata["checkpoint_only"] is True
+        assert sm.history[0].metadata["audit_trail_complete"] is False
+
+        assert len(sm.events) == 1
+        evt = sm.events[0]
+        assert evt.event_type == "run.checkpoint_reconstructed"
+        assert evt.event_type not in {"run.completed", "run.failed", "run.blocked", "run.cancelled"}
+        assert evt.payload["checkpoint"] is True
+        assert evt.payload["status"] == terminal_status.value
+        assert evt.payload["metadata"]["audit_trail_complete"] is False
+
+    # Active non-CREATED snapshot also starts as SNAPSHOT_CHECKPOINT and stays incomplete after interrupt.
+    active_run = _make_run_in_state(RunLifecycleStatus.UPGRADING)
+    active_sm = RunStateMachine.from_persisted(active_run)
+    assert active_sm.reconstruction_mode is ReconstructionMode.SNAPSHOT_CHECKPOINT
+    assert active_sm.has_complete_history is False
+    assert active_sm.events[0].event_type == "run.checkpoint_reconstructed"
+
+    active_sm.interrupt(occurred_at=_ts(90))
+    assert active_sm.status is RunLifecycleStatus.INFRASTRUCTURE_ERROR
+    assert active_sm.has_complete_history is False
+    assert len(active_sm.history) == 2
+    assert len(active_sm.events) == 2
+    assert active_sm.events[1].event_type == "run.failed"
+
+    # Normal new-run creation preserves CREATED mode and run.created event.
+    fresh_sm = RunStateMachine.create(
+        run_id="run_01JFRESH",
+        project_id="proj_sample",
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+    )
+    assert fresh_sm.reconstruction_mode is ReconstructionMode.CREATED
+    assert fresh_sm.has_complete_history is True
+    assert fresh_sm.history[0].is_checkpoint is False
+    assert fresh_sm.events[0].event_type == "run.created"
+
+
+def test_failed_operations_on_reconstructed_machine_leave_state_unchanged() -> None:
+    run_id = "run_01JRECONATOMIC"
+    plan = _load_plan("examples/sample-notes.v1.contract.json", run_id=run_id)
+    live_sm = RunStateMachine.create(
+        run_id=run_id,
+        project_id=plan.project_id,
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+        plan=plan,
+    )
+    sec = _advance_plan_to_collecting(live_sm, plan)
+
+    reconstructed = RunStateMachine.from_persisted(
+        live_sm.run,
+        plan=plan,
+        history=live_sm.history,
+        events=live_sm.events,
+    )
+    snapshot = (
+        reconstructed.run,
+        reconstructed.status,
+        reconstructed.verdict,
+        reconstructed.history,
+        reconstructed.events,
+        reconstructed.summary,
+        reconstructed.assertion_results,
+        reconstructed.reconstruction_mode,
+        reconstructed.has_complete_history,
+    )
+
+    with pytest.raises(IllegalStateTransitionError):
+        reconstructed.transition(RunLifecycleStatus.VERIFYING, occurred_at=_ts(sec))
+    with pytest.raises(DomainValidationError):
+        reconstructed.complete_with_assertions(
+            [_result_for(run_id, "unknown-id")],
+            occurred_at=_ts(sec),
+        )
+
+    assert (
+        reconstructed.run,
+        reconstructed.status,
+        reconstructed.verdict,
+        reconstructed.history,
+        reconstructed.events,
+        reconstructed.summary,
+        reconstructed.assertion_results,
+        reconstructed.reconstruction_mode,
+        reconstructed.has_complete_history,
+    ) == snapshot

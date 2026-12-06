@@ -8,7 +8,7 @@
 | R-04 | Installer silent switches differ | High / Medium | Explicit adapter / contract; no universal assumption | M0 / M3 |
 | R-05 | Malicious guest output / path traversal | Medium / High | Strict manifest, canonical paths, quotas, never execute | M2 |
 | R-06 | Raw comparison false positives | Medium / High | Semantic assertions by stable key / explicit transforms | M1 / M4 |
-| R-07 | Required skipped assertion creates false PASS | Low / Critical | Central verdict rules and regression tests | M1 |
+| R-07 | Required skipped assertion creates false PASS | Low / Critical | Central verdict rules, plan-completeness checks, and regression tests | M1 |
 | R-08 | Secrets or real user data staged | Medium / Critical | Synthetic fixtures, allowlists, secret scan, no home mapping | All |
 | R-09 | WinApp CLI preview changes | Medium / Medium | Optional adapter and capability check | M6 |
 | R-10 | Scope becomes generic automation suite | High / Medium | MVP boundaries and issue backlog gate | Every planning review |

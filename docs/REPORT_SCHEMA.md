@@ -59,6 +59,8 @@
 - `CANCELLED`: user cancellation.
 - `SIMULATED`: fake adapter execution; never real Sandbox pass.
 
+When finalizing against an execution plan, missing required planned assertions are recorded explicitly with assertion status `ERROR` (resolving the run to `INFRASTRUCTURE_ERROR`) and missing optional planned assertions are recorded explicitly as `SKIPPED`, ensuring `summary` and `assertions` reflect the full planned assertion set.
+
 ## Artifact metadata
 Stable ID, run ID, kind, relative path, SHA-256, size, media type, timestamp and trust classification. Guest artifacts remain untrusted until validated; never embed arbitrary binary contents into report.
 

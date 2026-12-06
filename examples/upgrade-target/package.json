@@ -5,8 +5,8 @@
   "description": "UpgradeProof M0 synthetic sample application for v1-to-v2 NSIS upgrade verification",
   "scripts": {
     "tauri": "tauri",
-    "build:v1": "tauri build --config src-tauri/tauri.v1.conf.json --bundles nsis -- --features mode-v1",
-    "build:v2": "tauri build --config src-tauri/tauri.v2.conf.json --bundles nsis"
+    "build:v1": "tauri build --config src-tauri/tauri.v1.conf.json --bundles nsis --features mode-v1 --ci",
+    "build:v2": "tauri build --config src-tauri/tauri.v2.conf.json --bundles nsis --ci"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"

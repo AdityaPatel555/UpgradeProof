@@ -1,4 +1,4 @@
-"""Exhaustive transition, cancellation, interruption, reconstruction, and verdict tests for RunStateMachine (UP-015 / UP-015A / UP-015B)."""
+"""Exhaustive transition, cancellation, interruption, reconstruction, and verdict tests for RunStateMachine (UP-015 / UP-015A / UP-015B / UP-015C)."""
 
 from __future__ import annotations
 
@@ -1594,3 +1594,436 @@ def test_failed_operations_on_reconstructed_machine_leave_state_unchanged() -> N
         reconstructed.reconstruction_mode,
         reconstructed.has_complete_history,
     ) == snapshot
+
+
+def test_up015c_strict_event_payload_integrity_checks_complete_canonical_payloads() -> None:
+    run_id = "run_01JUP015C"
+    sm, plan, next_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=run_id,
+    )
+    results = [
+        _result_for(run_id, a.id, status=AssertionStatus.PASS, required=True)
+        for a in plan.assertions
+    ]
+    sm.complete_with_assertions(results, occurred_at=_ts(next_sec), manifest_sha256="d" * 64)
+    base_history = list(sm.history)
+    base_events = [RunEvent.from_json(evt.to_json()) for evt in sm.events]
+
+    # 1. Complete canonical payloads (including JSON round-trip) are accepted intact.
+    reconstructed = RunStateMachine.from_persisted(
+        sm.run,
+        plan=plan,
+        history=base_history,
+        events=base_events,
+    )
+    assert reconstructed.events == sm.events
+
+    # 2. Missing reason rejected when source record contains a reason.
+    missing_reason_payload = dict(base_events[0].payload)
+    del missing_reason_payload["reason"]
+    missing_reason_events = list(base_events)
+    missing_reason_events[0] = replace(missing_reason_events[0], payload=missing_reason_payload)
+    with pytest.raises(DomainValidationError) as exc_missing_reason:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=missing_reason_events)
+    assert exc_missing_reason.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_missing_reason.value.field == "events[0].payload.reason"
+
+    # 3. Missing metadata rejected when source record contains metadata.
+    missing_meta_payload = dict(base_events[0].payload)
+    del missing_meta_payload["metadata"]
+    missing_meta_events = list(base_events)
+    missing_meta_events[0] = replace(missing_meta_events[0], payload=missing_meta_payload)
+    with pytest.raises(DomainValidationError) as exc_missing_meta:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=missing_meta_events)
+    assert exc_missing_meta.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_missing_meta.value.field == "events[0].payload.metadata"
+
+    # 4. Incomplete nested metadata rejected (missing nested mapping key and truncated sequence).
+    incomplete_summary_meta = {
+        k: v for k, v in base_events[-1].payload["metadata"].items()
+    }
+    summary_dict = dict(incomplete_summary_meta["summary"])
+    del summary_dict["required_passed"]
+    incomplete_summary_meta["summary"] = summary_dict
+    incomplete_nested_events = list(base_events)
+    incomplete_nested_events[-1] = replace(
+        incomplete_nested_events[-1],
+        payload={**dict(base_events[-1].payload), "metadata": incomplete_summary_meta},
+    )
+    with pytest.raises(DomainValidationError) as exc_incomplete_nested:
+        RunStateMachine.from_persisted(
+            sm.run,
+            plan=plan,
+            history=base_history,
+            events=incomplete_nested_events,
+        )
+    assert exc_incomplete_nested.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_incomplete_nested.value.field == "events[11].payload.metadata.summary.required_passed"
+
+    short_seq_meta = {
+        **dict(base_events[-1].payload["metadata"]),
+        "assertion_ids": list(base_events[-1].payload["metadata"]["assertion_ids"])[:-1],
+    }
+    short_seq_events = list(base_events)
+    short_seq_events[-1] = replace(
+        short_seq_events[-1],
+        payload={**dict(base_events[-1].payload), "metadata": short_seq_meta},
+    )
+    with pytest.raises(DomainValidationError) as exc_short_seq:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=short_seq_events)
+    assert exc_short_seq.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_short_seq.value.field == "events[11].payload.metadata.assertion_ids"
+
+    # 5. Incorrect reason rejected.
+    wrong_reason_events = list(base_events)
+    wrong_reason_events[0] = replace(
+        wrong_reason_events[0],
+        payload={**dict(base_events[0].payload), "reason": "different reason"},
+    )
+    with pytest.raises(DomainValidationError) as exc_wrong_reason:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=wrong_reason_events)
+    assert exc_wrong_reason.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_wrong_reason.value.field == "events[0].payload.reason"
+
+    # 6. Incorrect metadata rejected (nested value change and bool vs int confusion).
+    wrong_meta_summary = {**dict(base_events[-1].payload["metadata"]["summary"]), "required_passed": 3}
+    wrong_meta_events = list(base_events)
+    wrong_meta_events[-1] = replace(
+        wrong_meta_events[-1],
+        payload={
+            **dict(base_events[-1].payload),
+            "metadata": {**dict(base_events[-1].payload["metadata"]), "summary": wrong_meta_summary},
+        },
+    )
+    with pytest.raises(DomainValidationError) as exc_wrong_meta:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=wrong_meta_events)
+    assert exc_wrong_meta.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_wrong_meta.value.field == "events[11].payload.metadata.summary.required_passed"
+
+    bool_confusion_summary = {
+        **dict(base_events[-1].payload["metadata"]["summary"]),
+        "total_assertions": True,
+    }
+    bool_confusion_events = list(base_events)
+    bool_confusion_events[-1] = replace(
+        bool_confusion_events[-1],
+        payload={
+            **dict(base_events[-1].payload),
+            "metadata": {**dict(base_events[-1].payload["metadata"]), "summary": bool_confusion_summary},
+        },
+    )
+    with pytest.raises(DomainValidationError) as exc_bool_meta:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=bool_confusion_events)
+    assert exc_bool_meta.value.code == "EVENT_PAYLOAD_MISMATCH"
+
+    # 7. Unexpected payload fields (including explicit None / empty metadata on optional fields) rejected.
+    unexpected_cases = [
+        (0, {**dict(base_events[0].payload), "unexpected_field": "extra"}, "events[0].payload.unexpected_field"),
+        (0, {**dict(base_events[0].payload), "from_status": None}, "events[0].payload.from_status"),
+        (1, {**dict(base_events[1].payload), "verdict": None}, "events[1].payload.verdict"),
+        (1, {**dict(base_events[1].payload), "error_code": None}, "events[1].payload.error_code"),
+        (1, {**dict(base_events[1].payload), "metadata": {}}, "events[1].payload.metadata"),
+        (1, {**dict(base_events[1].payload), "checkpoint": False}, "events[1].payload.checkpoint"),
+        (1, {**dict(base_events[1].payload), "checkpoint": None}, "events[1].payload.checkpoint"),
+        (
+            11,
+            {
+                **dict(base_events[11].payload),
+                "metadata": {**dict(base_events[11].payload["metadata"]), "extra_nested": True},
+            },
+            "events[11].payload.metadata.extra_nested",
+        ),
+    ]
+    for evt_idx, bad_payload, expected_field in unexpected_cases:
+        tampered_events = list(base_events)
+        tampered_events[evt_idx] = replace(tampered_events[evt_idx], payload=bad_payload)
+        with pytest.raises(DomainValidationError) as exc_unexpected:
+            RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=tampered_events)
+        assert exc_unexpected.value.code == "EVENT_PAYLOAD_MISMATCH"
+        assert exc_unexpected.value.field == expected_field
+
+    # 8. Missing error_code rejected when required by history.
+    err_run_id = "run_01JERRPAYLOAD"
+    sm_err, err_plan, err_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=err_run_id,
+    )
+    sm_err.fail_infrastructure(
+        occurred_at=_ts(err_sec),
+        reason="Guest artifact hash mismatch",
+        error_code="ARTIFACT_REJECTED",
+    )
+    err_history = list(sm_err.history)
+    err_events = list(sm_err.events)
+    assert RunStateMachine.from_persisted(sm_err.run, plan=err_plan, history=err_history, events=err_events).events == tuple(err_events)
+
+    missing_err_payload = dict(err_events[-1].payload)
+    del missing_err_payload["error_code"]
+    missing_err_events = list(err_events)
+    missing_err_events[-1] = replace(missing_err_events[-1], payload=missing_err_payload)
+    with pytest.raises(DomainValidationError) as exc_missing_err:
+        RunStateMachine.from_persisted(
+            sm_err.run,
+            plan=err_plan,
+            history=err_history,
+            events=missing_err_events,
+        )
+    assert exc_missing_err.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_missing_err.value.field == f"events[{len(err_events) - 1}].payload.error_code"
+
+    # Caller inputs remain untouched after rejections.
+    assert base_history == list(sm.history)
+    assert base_events == list(sm.events)
+
+
+def test_up015c_deterministic_event_id_enforced_without_rewriting() -> None:
+    run_id = "run_01JDETID"
+    sm, plan, next_sec = _make_planned_machine(
+        "examples/sample-notes.v1.contract.json",
+        run_id=run_id,
+    )
+    results = [
+        _result_for(run_id, a.id, status=AssertionStatus.PASS, required=True)
+        for a in plan.assertions
+    ]
+    sm.complete_with_assertions(results, occurred_at=_ts(next_sec))
+    base_history = list(sm.history)
+    base_events = list(sm.events)
+
+    # Wrong custom ID rejected.
+    bad_custom_id = list(base_events)
+    bad_custom_id[0] = replace(bad_custom_id[0], id="evt_custom_0001")
+    with pytest.raises(DomainValidationError) as exc_custom:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=bad_custom_id)
+    assert exc_custom.value.code == "EVENT_ID_MISMATCH"
+    assert exc_custom.value.field == "events[0].id"
+    assert bad_custom_id[0].id == "evt_custom_0001"
+
+    # Unpadded ID rejected.
+    bad_padding_id = list(base_events)
+    bad_padding_id[0] = replace(bad_padding_id[0], id=f"evt_{run_id}_1")
+    with pytest.raises(DomainValidationError) as exc_pad:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=bad_padding_id)
+    assert exc_pad.value.code == "EVENT_ID_MISMATCH"
+    assert exc_pad.value.field == "events[0].id"
+
+    # Swapped deterministic IDs across sequences rejected.
+    swapped_ids = list(base_events)
+    swapped_ids[0] = replace(swapped_ids[0], id=base_events[1].id)
+    swapped_ids[1] = replace(swapped_ids[1], id=base_events[0].id)
+    with pytest.raises(DomainValidationError) as exc_swapped:
+        RunStateMachine.from_persisted(sm.run, plan=plan, history=base_history, events=swapped_ids)
+    assert exc_swapped.value.code == "EVENT_ID_MISMATCH"
+    assert exc_swapped.value.field == "events[0].id"
+
+
+def test_up015c_initial_created_timestamp_and_error_code_consistency() -> None:
+    run = TestRun(
+        id="run_01JCON",
+        project_id="proj_sample",
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        status=RunLifecycleStatus.INFRASTRUCTURE_ERROR,
+        verdict=TestVerdict.ERROR,
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+        finished_at=_ts(20),
+        error_code="SANDBOX_CRASHED",
+        error_summary="Sandbox terminated unexpectedly",
+    )
+    valid_history = [
+        TransitionRecord(
+            sequence=1,
+            from_status=None,
+            to_status=RunLifecycleStatus.CREATED,
+            occurred_at=T0,
+            reason="run created",
+            metadata={"execution_mode": ExecutionMode.SANDBOX.value},
+        ),
+        TransitionRecord(
+            sequence=2,
+            from_status=RunLifecycleStatus.CREATED,
+            to_status=RunLifecycleStatus.INFRASTRUCTURE_ERROR,
+            occurred_at=_ts(20),
+            verdict=TestVerdict.ERROR,
+            reason="Sandbox terminated unexpectedly",
+            error_code="SANDBOX_CRASHED",
+        ),
+    ]
+    valid_events = [
+        RunEvent(
+            id="evt_run_01JCON_0001",
+            run_id=run.id,
+            sequence=1,
+            occurred_at=T0,
+            event_type="run.created",
+            payload={
+                "status": "CREATED",
+                "execution_mode": ExecutionMode.SANDBOX.value,
+                "reason": "run created",
+                "metadata": {"execution_mode": ExecutionMode.SANDBOX.value},
+            },
+        ),
+        RunEvent(
+            id="evt_run_01JCON_0002",
+            run_id=run.id,
+            sequence=2,
+            occurred_at=_ts(20),
+            event_type="run.failed",
+            payload={
+                "status": "INFRASTRUCTURE_ERROR",
+                "execution_mode": ExecutionMode.SANDBOX.value,
+                "from_status": "CREATED",
+                "verdict": "ERROR",
+                "reason": "Sandbox terminated unexpectedly",
+                "error_code": "SANDBOX_CRASHED",
+            },
+        ),
+    ]
+
+    reconstructed = RunStateMachine.from_persisted(run, history=valid_history, events=valid_events)
+    assert reconstructed.history == tuple(valid_history)
+    assert reconstructed.events == tuple(valid_events)
+
+    # Initial CREATED timestamp after started_at rejected (not merely < started_at).
+    late_created_history = [
+        replace(valid_history[0], occurred_at=_ts(5)),
+        valid_history[1],
+    ]
+    with pytest.raises(DomainValidationError) as exc_late_created:
+        RunStateMachine.from_persisted(run, history=late_created_history)
+    assert exc_late_created.value.code == "HISTORY_TIMESTAMP_MISMATCH"
+    assert exc_late_created.value.field == "history[0].occurred_at"
+
+    # Initial CREATED timestamp before started_at still rejected.
+    early_created_history = [
+        replace(valid_history[0], occurred_at=_ts(-5)),
+        valid_history[1],
+    ]
+    with pytest.raises(DomainValidationError) as exc_early_created:
+        RunStateMachine.from_persisted(run, history=early_created_history)
+    assert exc_early_created.value.code == "HISTORY_TIMESTAMP_PRECEDES_START"
+    assert exc_early_created.value.field == "history[0].occurred_at"
+
+    # Run has error_code, final history record missing error_code -> rejected.
+    history_missing_err = [
+        valid_history[0],
+        replace(valid_history[1], error_code=None),
+    ]
+    with pytest.raises(DomainValidationError) as exc_hist_missing_err:
+        RunStateMachine.from_persisted(run, history=history_missing_err)
+    assert exc_hist_missing_err.value.code == "HISTORY_ERROR_CODE_MISMATCH"
+
+    # History has error_code, TestRun missing error_code -> rejected.
+    run_missing_err = replace(run, error_code=None)
+    with pytest.raises(DomainValidationError) as exc_run_missing_err:
+        RunStateMachine.from_persisted(run_missing_err, history=valid_history)
+    assert exc_run_missing_err.value.code == "HISTORY_ERROR_CODE_MISMATCH"
+
+    # Distinct error_codes -> rejected.
+    history_wrong_err = [
+        valid_history[0],
+        replace(valid_history[1], error_code="DIFFERENT_CODE"),
+    ]
+    with pytest.raises(DomainValidationError) as exc_diff_err:
+        RunStateMachine.from_persisted(run, history=history_wrong_err)
+    assert exc_diff_err.value.code == "HISTORY_ERROR_CODE_MISMATCH"
+
+
+def test_up015c_nested_json_metadata_sequences_and_explicit_absence_validated() -> None:
+    run = TestRun(
+        id="run_01JNEST",
+        project_id="proj_sample",
+        contract_snapshot_id="cnt_1",
+        from_release_id="rel_v1",
+        to_release_id="rel_v2",
+        status=RunLifecycleStatus.VALIDATING,
+        verdict=None,
+        execution_mode=ExecutionMode.SANDBOX,
+        started_at=T0,
+    )
+    nested_meta = {
+        "checks": [
+            {"id": "chk-1", "required": True, "retries": 0},
+            {"id": "chk-2", "required": False, "tags": ["smoke", "pre"]},
+        ],
+        "thresholds": {"timeout_ms": 1500, "note": None},
+    }
+    history = [
+        TransitionRecord(
+            sequence=1,
+            from_status=None,
+            to_status=RunLifecycleStatus.CREATED,
+            occurred_at=T0,
+        ),
+        TransitionRecord(
+            sequence=2,
+            from_status=RunLifecycleStatus.CREATED,
+            to_status=RunLifecycleStatus.VALIDATING,
+            occurred_at=_ts(10),
+            metadata=nested_meta,
+        ),
+    ]
+    events = [
+        RunEvent(
+            id="evt_run_01JNEST_0001",
+            run_id=run.id,
+            sequence=1,
+            occurred_at=T0,
+            event_type="run.created",
+            payload={"status": "CREATED", "execution_mode": ExecutionMode.SANDBOX.value},
+        ),
+        RunEvent(
+            id="evt_run_01JNEST_0002",
+            run_id=run.id,
+            sequence=2,
+            occurred_at=_ts(10),
+            event_type="run.phase_changed",
+            payload={
+                "status": "VALIDATING",
+                "execution_mode": ExecutionMode.SANDBOX.value,
+                "from_status": "CREATED",
+                "metadata": copy.deepcopy(nested_meta),
+            },
+        ),
+    ]
+
+    sm = RunStateMachine.from_persisted(run, history=history, events=events)
+    assert sm.events == tuple(events)
+
+    # Missing reason on event 1 is accepted ONLY because history[0].reason is None.
+    # Supplying explicit reason=None on event 1 must be rejected.
+    bad_opt_none = [
+        replace(events[0], payload={**dict(events[0].payload), "reason": None}),
+        events[1],
+    ]
+    with pytest.raises(DomainValidationError) as exc_opt_none:
+        RunStateMachine.from_persisted(run, history=history, events=bad_opt_none)
+    assert exc_opt_none.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_opt_none.value.field == "events[0].payload.reason"
+
+    # Nested bool vs int confusion inside sequence-of-dicts rejected (1 vs True, False vs 0).
+    bad_bool_meta = copy.deepcopy(nested_meta)
+    bad_bool_meta["checks"][0]["required"] = 1
+    bad_events = [
+        events[0],
+        replace(events[1], payload={**dict(events[1].payload), "metadata": bad_bool_meta}),
+    ]
+    with pytest.raises(DomainValidationError) as exc_nested_bool:
+        RunStateMachine.from_persisted(run, history=history, events=bad_events)
+    assert exc_nested_bool.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_nested_bool.value.field == "events[1].payload.metadata.checks[0].required"
+
+    # Missing nested key inside mapping inside list rejected.
+    bad_missing_nested = copy.deepcopy(nested_meta)
+    del bad_missing_nested["thresholds"]["note"]
+    bad_missing_events = [
+        events[0],
+        replace(events[1], payload={**dict(events[1].payload), "metadata": bad_missing_nested}),
+    ]
+    with pytest.raises(DomainValidationError) as exc_nested_missing:
+        RunStateMachine.from_persisted(run, history=history, events=bad_missing_events)
+    assert exc_nested_missing.value.code == "EVENT_PAYLOAD_MISMATCH"
+    assert exc_nested_missing.value.field == "events[1].payload.metadata.thresholds.note"

@@ -22,6 +22,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-015 Run state machine (`DONE`, `#24`):** legal transitions and terminal states.
 - **UP-015A Plan assertion completeness (`DONE`, `#26`):** enforce planned assertion coverage, reject duplicate/unknown results atomically, materialize missing required/optional assertions, and keep `RunSummary` complete.
 - **UP-015B History and event reconstruction (`DONE`, `#28`):** validate full persisted transition histories and 1-to-1 events, reconstruct all omitted events from history, and mark snapshot-only reconstructions explicitly as `SNAPSHOT_CHECKPOINT`.
+- **UP-015C Strict event payload integrity (`DONE`, `#30`):** enforce exact canonical event payload matching (including nested metadata and rejecting missing or unexpected fields), deterministic event IDs (`evt_{run_id}_{sequence:04d}`), initial `CREATED` timestamp alignment with `started_at`, and exact `run`/`history` `error_code` parity atomically before reconstruction.
 - **UP-016 File assertion adapter:** exists / not exists / hash / size.
 - **UP-017 JSON assertion adapter:** path exists / equals / array count.
 - **UP-018 JSON record preservation:** compare stable IDs and selected fields.

@@ -3,6 +3,17 @@
 ## Support boundary
 Windows Sandbox is the first real execution backend. It is a disposable Windows guest, not a universal feature. Initial target is a supported Windows 11 host with Sandbox feature and hardware virtualization enabled. Preflight reports exact capability / prerequisite status.
 
+## Preflight readiness model (`UP-022`)
+`upgradeproof.preflight` (`PreflightStatus`, `CapabilityState`, `CapabilityRecord`, `PreflightResult`, `evaluate_preflight_status`, `evaluate_preflight`) models host readiness from already-observed capabilities without inspecting the machine or altering host state:
+
+- **Aggregate outcomes:**
+  - `READY` (`can_execute=True`): every recorded capability is `AVAILABLE`.
+  - `DEGRADED` (`can_execute=True`): all required capabilities are `AVAILABLE`, while one or more optional capabilities are `UNAVAILABLE` or `UNKNOWN` (without pretending optional capabilities succeeded).
+  - `BLOCKED` (`can_execute=False`): at least one required capability is `UNAVAILABLE` or `UNKNOWN`. Empty capability collections are rejected (`PreflightValidationError`) rather than producing a misleading `READY` outcome, and callers cannot override derived aggregate status.
+- **Required vs. optional & `UNKNOWN` handling:** Required checks (`required=True`) block execution whenever `UNAVAILABLE` or `UNKNOWN`; optional checks (`required=False`) degrade readiness to `DEGRADED` without blocking execution. `UNKNOWN` is explicit and never silently treated as `AVAILABLE`.
+- **Separation from host detection:** `UP-022` defines pure, immutable, bounded domain models preserving deterministic capability order and strictly rejecting arbitrary environment dumps, secrets, personal profile paths, and unbounded payloads. Actual read-only host inspection (OS, Windows edition/build, Windows Sandbox feature, hardware virtualization, staging storage, host tooling) belongs to `UP-023`.
+- **Non-mutating guarantee:** Preflight is strictly read-only and must never enable or toggle Windows features, alter firmware/virtualization settings, install tools, execute target installers, or start Windows Sandbox.
+
 ## `.wsb` security baseline
 Generate a per-run config:
 - `<Networking>Disable</Networking>`.

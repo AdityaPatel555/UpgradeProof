@@ -5,8 +5,13 @@ function renderPayload(payload) {
   document.getElementById("version-badge").textContent = `v${identity.app_version}`;
   document.getElementById("schema-badge").textContent = `Schema v${identity.state_schema_version}`;
   document.getElementById("state-file-path").textContent = state_file;
+
+  const sortText = state.preferences.default_sort ? ` | Sort: ${state.preferences.default_sort}` : "";
+  const migrationText = state.migration
+    ? ` | Migrated from v${state.migration.from_schema} (${state.migration.migrated_from_app_version})`
+    : "";
   document.getElementById("preferences-summary").textContent =
-    `Theme: ${state.preferences.theme} | Autosave: ${state.preferences.autosave_seconds}s | Folders: ${state.folders.length}`;
+    `Theme: ${state.preferences.theme} | Autosave: ${state.preferences.autosave_seconds}s | Folders: ${state.folders.length}${sortText}${migrationText}`;
   document.getElementById("status-message").textContent =
     `Loaded ${state.records.length} record(s) from persisted v${state.schema_version} state.`;
 
@@ -40,7 +45,11 @@ function renderPayload(payload) {
 
     const metaEl = document.createElement("div");
     metaEl.className = "record-meta";
-    metaEl.textContent = `Folder: ${record.folder_id ?? "none"} | Created: ${record.created_at}`;
+    const v2Details =
+      typeof record.word_count === "number"
+        ? ` | Words: ${record.word_count} | Priority: ${record.priority}`
+        : "";
+    metaEl.textContent = `Folder: ${record.folder_id ?? "none"} | Created: ${record.created_at}${v2Details}`;
 
     li.appendChild(titleEl);
     li.appendChild(bodyEl);

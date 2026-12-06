@@ -2524,6 +2524,7 @@ name = "sample-notes-cli"
 version = "0.1.0"
 dependencies = [
  "sample-notes-core",
+ "serde",
  "serde_json",
 ]
 

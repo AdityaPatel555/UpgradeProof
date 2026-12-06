@@ -33,15 +33,13 @@ from upgradeproof.domain import (
     validate_version,
 )
 
+from upgradeproof.reporting import build_report_format_checker
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPORTS_DIR = REPO_ROOT / "packages" / "reports"
 SCHEMA_PATH = REPORTS_DIR / "upgradeproof.report.v1.schema.json"
 VALID_FIXTURES_DIR = REPORTS_DIR / "fixtures" / "valid"
 INVALID_FIXTURES_DIR = REPORTS_DIR / "fixtures" / "invalid"
-
-_RFC3339_DT_RE = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"
-)
 
 
 def _load_schema() -> dict[str, Any]:
@@ -49,23 +47,7 @@ def _load_schema() -> dict[str, Any]:
 
 
 def _format_checker() -> FormatChecker:
-    checker = FormatChecker()
-    if "date-time" not in checker.checkers:
-
-        @checker.checks("date-time", ValueError)
-        def _check_rfc3339_datetime(instance: object) -> bool:
-            if not isinstance(instance, str):
-                return True
-            if _RFC3339_DT_RE.fullmatch(instance) is None:
-                raise ValueError(f"invalid RFC 3339 date-time: {instance!r}")
-            # Python's datetime.fromisoformat rejects leap-second ':60'; normalize ':60' to ':59' for calendar check.
-            normalized = re.sub(r":60(?=(?:\.[0-9]+)?(?:[Zz]|[+-]))", ":59", instance)
-            parsed = datetime.fromisoformat(normalized)
-            if parsed.tzinfo is None or parsed.utcoffset() is None:
-                raise ValueError(f"missing timezone offset in date-time: {instance!r}")
-            return True
-
-    return checker
+    return build_report_format_checker()
 
 
 def _validator() -> Draft202012Validator:

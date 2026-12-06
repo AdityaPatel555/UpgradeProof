@@ -54,6 +54,7 @@ Never map the parent app-data directory, home directory, source repo or drive ro
 - Reject traversal, absolute paths, unexpected types and oversized files.
 - Copy allowed output to controlled evidence store and hash each file.
 - Treat all content as untrusted; never execute it or render unescaped HTML.
+- **Quiescent collection boundary:** Current path confinement checks (`resolve_confined_path()`) validate path segments prior to opening/stat'ing a path and are not TOCTOU-proof against concurrent path replacement; staging manager (`UP-024`) and artifact collector (`UP-028`) must only inspect output after guest execution has stopped and the staging root is quiescent, and enforce handle-based safety where required.
 
 ## Lifecycle
 Start only after preflight / contract validation. Keep per-run lock. Track Sandbox process lifecycle through a tested adapter. On cancellation, request guest stop, wait bounded grace, then terminate / close only through a documented tested mechanism. Record cleanup status. Cleanup only canonical paths under the run root.

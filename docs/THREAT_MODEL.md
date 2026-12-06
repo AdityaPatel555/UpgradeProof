@@ -54,4 +54,4 @@ Scope: UpgradeProof host, Python engine, Sandbox guest, contracts, installers, g
 - Sandbox unavailable → BLOCKED; fake adapter only SIMULATED.
 
 ## Residual risks
-Windows kernel / hypervisor, Sandbox integration and application-specific vulnerabilities remain in the trusted computing base. Never market Sandbox as perfect malware containment.
+Windows kernel / hypervisor, Sandbox integration and application-specific vulnerabilities remain in the trusted computing base. Never market Sandbox as perfect malware containment. In addition, current host path-confinement helpers (`resolve_confined_path()`) perform pre-open filesystem checks rather than race-free handle-pinned traversal, so file assertions must run only against a quiescent, host-controlled staging root after guest writes stop (tracked for `UP-024` / `UP-028`).

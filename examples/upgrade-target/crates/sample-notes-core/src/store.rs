@@ -1,13 +1,20 @@
-//! Atomic JSON persistence helpers for `Sample Notes` state files.
+//! Atomic JSON persistence helpers for `Sample Notes` v1 and v2 state files.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::state::{StateError, StateV1};
+use serde::Serialize;
+
+use crate::state::{
+    PersistedState, StateError, StateV1, StateV2, STATE_SCHEMA_V1, STATE_SCHEMA_V2,
+};
 
 /// File name stored inside the application data directory.
 pub const STATE_FILE_NAME: &str = "state.json";
+
+/// Backup file name written before migrating `state.json` from v1 to v2.
+pub const V1_BACKUP_FILE_NAME: &str = "state.v1.backup.json";
 
 /// Returns the canonical file path for `state.json` under `state_dir`.
 #[must_use]
@@ -15,14 +22,18 @@ pub fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILE_NAME)
 }
 
-/// Atomically writes `state` as pretty JSON to `state_dir/state.json`.
-pub fn save_state_v1_atomic(state_dir: &Path, state: &StateV1) -> Result<PathBuf, StateError> {
-    state.validate()?;
-    fs::create_dir_all(state_dir)?;
+/// Returns the backup file path written before migrating v1 state to v2.
+#[must_use]
+pub fn v1_backup_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(V1_BACKUP_FILE_NAME)
+}
 
-    let target = state_file_path(state_dir);
-    let tmp = state_dir.join("state.json.tmp");
-    let json = serde_json::to_string_pretty(state)?;
+fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<PathBuf, StateError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(value)?;
 
     {
         let mut file = fs::File::create(&tmp)?;
@@ -32,10 +43,22 @@ pub fn save_state_v1_atomic(state_dir: &Path, state: &StateV1) -> Result<PathBuf
     }
 
     if target.exists() {
-        fs::remove_file(&target)?;
+        fs::remove_file(target)?;
     }
-    fs::rename(&tmp, &target)?;
-    Ok(target)
+    fs::rename(&tmp, target)?;
+    Ok(target.to_path_buf())
+}
+
+/// Atomically writes `StateV1` as pretty JSON to `state_dir/state.json`.
+pub fn save_state_v1_atomic(state_dir: &Path, state: &StateV1) -> Result<PathBuf, StateError> {
+    state.validate()?;
+    write_json_atomic(&state_file_path(state_dir), state)
+}
+
+/// Atomically writes `StateV2` as pretty JSON to `state_dir/state.json`.
+pub fn save_state_v2_atomic(state_dir: &Path, state: &StateV2) -> Result<PathBuf, StateError> {
+    state.validate()?;
+    write_json_atomic(&state_file_path(state_dir), state)
 }
 
 /// Loads and validates `StateV1` from `state_dir/state.json`.
@@ -45,6 +68,46 @@ pub fn load_state_v1(state_dir: &Path) -> Result<StateV1, StateError> {
     let state: StateV1 = serde_json::from_str(&raw)?;
     state.validate()?;
     Ok(state)
+}
+
+/// Loads and validates `StateV2` from `state_dir/state.json`.
+pub fn load_state_v2(state_dir: &Path) -> Result<StateV2, StateError> {
+    let target = state_file_path(state_dir);
+    let raw = fs::read_to_string(&target)?;
+    let state: StateV2 = serde_json::from_str(&raw)?;
+    state.validate()?;
+    Ok(state)
+}
+
+/// Loads `state.json` dispatching on `schema_version` (`1` or `2`).
+pub fn load_any_state(state_dir: &Path) -> Result<PersistedState, StateError> {
+    let target = state_file_path(state_dir);
+    let raw = fs::read_to_string(&target)?;
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    let version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            StateError::Validation("missing or invalid integer schema_version".to_string())
+        })?;
+
+    match version {
+        STATE_SCHEMA_V1 => {
+            let state: StateV1 = serde_json::from_value(value)?;
+            state.validate()?;
+            Ok(PersistedState::V1(state))
+        }
+        STATE_SCHEMA_V2 => {
+            let state: StateV2 = serde_json::from_value(value)?;
+            state.validate()?;
+            Ok(PersistedState::V2(state))
+        }
+        other => Err(StateError::UnsupportedSchemaVersion {
+            expected: STATE_SCHEMA_V2,
+            actual: other,
+        }),
+    }
 }
 
 /// Loads `state.json` if present, or creates and saves an empty default v1 state.
@@ -61,7 +124,7 @@ pub fn init_or_load_v1(state_dir: &Path, app_version: &str) -> Result<StateV1, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::RecordV1;
+    use crate::state::{RecordV1, RecordV2};
 
     struct TempDirGuard(PathBuf);
 
@@ -104,6 +167,28 @@ mod tests {
 
         let loaded = load_state_v1(&guard.0).expect("load v1 state");
         assert_eq!(loaded, state);
+    }
+
+    #[test]
+    fn round_trip_save_and_load_preserves_v2_state() {
+        let guard = TempDirGuard::new("round_trip_v2");
+        let mut state = StateV2::empty_default("2.0.0");
+        state.records.push(RecordV2 {
+            id: "rec_0001".to_string(),
+            folder_id: Some("fld_inbox".to_string()),
+            title: "V2 note".to_string(),
+            body: "Three sample words".to_string(),
+            tags: vec!["v2".to_string()],
+            archived: false,
+            due_date: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            word_count: 3,
+            priority: "normal".to_string(),
+        });
+
+        save_state_v2_atomic(&guard.0, &state).expect("save v2 state");
+        let loaded = load_any_state(&guard.0).expect("load any v2");
+        assert_eq!(loaded, PersistedState::V2(state));
     }
 
     #[test]

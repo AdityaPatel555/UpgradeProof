@@ -1,10 +1,12 @@
-//! Tauri 2 shell and persisted state bridge for `Sample Notes`.
+//! Tauri 2 shell and persisted state bridge for `Sample Notes` (v1.0.0 and v2.0.0).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sample_notes_core::state::StateV1;
-use sample_notes_core::store::{init_or_load_v1, save_state_v1_atomic, state_file_path};
+use sample_notes_core::state::{PersistedState, StateV2};
+use sample_notes_core::store::{
+    init_or_load_v1, load_any_state, save_state_v1_atomic, save_state_v2_atomic, state_file_path,
+};
 use sample_notes_core::AppIdentity;
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -12,6 +14,7 @@ use tauri::{Manager, State};
 struct AppRuntime {
     state_dir: PathBuf,
     app_version: String,
+    is_v1_release: bool,
     lock: Mutex<()>,
 }
 
@@ -20,13 +23,17 @@ struct AppRuntime {
 struct UiStateResponse {
     identity: AppIdentity,
     state_file: String,
-    state: StateV1,
+    state: PersistedState,
 }
 
 #[derive(Debug)]
 struct LaunchArgs {
     state_dir_override: Option<PathBuf>,
     headless_init: bool,
+}
+
+fn is_v1_release(app_version: &str) -> bool {
+    cfg!(feature = "mode-v1") || app_version.starts_with("1.")
 }
 
 fn parse_launch_args<I, S>(args: I) -> LaunchArgs
@@ -56,14 +63,29 @@ where
     }
 }
 
+fn init_or_load_for_release(
+    state_dir: &Path,
+    app_version: &str,
+    v1_mode: bool,
+) -> Result<PersistedState, String> {
+    if v1_mode {
+        let state = init_or_load_v1(state_dir, app_version).map_err(|err| err.to_string())?;
+        return Ok(PersistedState::V1(state));
+    }
+
+    let path = state_file_path(state_dir);
+    if !path.exists() {
+        let v2 = StateV2::empty_default(app_version);
+        save_state_v2_atomic(state_dir, &v2).map_err(|err| err.to_string())?;
+        return Ok(PersistedState::V2(v2));
+    }
+    load_any_state(state_dir).map_err(|err| err.to_string())
+}
+
 /// Returns the running release identity and state schema version to the UI.
 #[tauri::command]
 fn get_app_info(runtime: State<'_, AppRuntime>) -> AppIdentity {
-    let schema_version = if cfg!(feature = "mode-v1") || runtime.app_version.starts_with("1.") {
-        1
-    } else {
-        2
-    };
+    let schema_version = if runtime.is_v1_release { 1 } else { 2 };
     AppIdentity::new(runtime.app_version.clone(), schema_version)
 }
 
@@ -74,10 +96,13 @@ fn get_state(runtime: State<'_, AppRuntime>) -> Result<UiStateResponse, String> 
         .lock
         .lock()
         .map_err(|_| "runtime state lock poisoned".to_string())?;
-    let state =
-        init_or_load_v1(&runtime.state_dir, &runtime.app_version).map_err(|err| err.to_string())?;
+    let state = init_or_load_for_release(
+        &runtime.state_dir,
+        &runtime.app_version,
+        runtime.is_v1_release,
+    )?;
     Ok(UiStateResponse {
-        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version),
+        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version()),
         state_file: state_file_path(&runtime.state_dir)
             .to_string_lossy()
             .into_owned(),
@@ -102,20 +127,37 @@ fn add_note(
         .lock
         .lock()
         .map_err(|_| "runtime state lock poisoned".to_string())?;
-    let mut state =
-        init_or_load_v1(&runtime.state_dir, &runtime.app_version).map_err(|err| err.to_string())?;
-    state
-        .append_note(
-            trimmed_title,
-            body,
-            folder_id,
-            "2026-01-01T00:00:00Z".to_string(),
-        )
-        .map_err(|err| err.to_string())?;
-    save_state_v1_atomic(&runtime.state_dir, &state).map_err(|err| err.to_string())?;
+    let mut state = init_or_load_for_release(
+        &runtime.state_dir,
+        &runtime.app_version,
+        runtime.is_v1_release,
+    )?;
+
+    match &mut state {
+        PersistedState::V1(v1) => {
+            v1.append_note(
+                trimmed_title,
+                body,
+                folder_id,
+                "2026-01-01T00:00:00Z".to_string(),
+            )
+            .map_err(|err| err.to_string())?;
+            save_state_v1_atomic(&runtime.state_dir, v1).map_err(|err| err.to_string())?;
+        }
+        PersistedState::V2(v2) => {
+            v2.append_note(
+                trimmed_title,
+                body,
+                folder_id,
+                "2026-01-01T00:00:00Z".to_string(),
+            )
+            .map_err(|err| err.to_string())?;
+            save_state_v2_atomic(&runtime.state_dir, v2).map_err(|err| err.to_string())?;
+        }
+    }
 
     Ok(UiStateResponse {
-        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version),
+        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version()),
         state_file: state_file_path(&runtime.state_dir)
             .to_string_lossy()
             .into_owned(),
@@ -131,11 +173,13 @@ pub fn run() {
     tauri::Builder::default()
         .setup(move |app| {
             let app_version = app.package_info().version.to_string();
+            let v1_mode = is_v1_release(&app_version);
             let state_dir = match &launch_args.state_dir_override {
                 Some(path) => path.clone(),
                 None => app.path().app_data_dir()?,
             };
-            let _initial = init_or_load_v1(&state_dir, &app_version)?;
+            init_or_load_for_release(&state_dir, &app_version, v1_mode)
+                .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
 
             if launch_args.headless_init {
                 app.handle().exit(0);
@@ -145,6 +189,7 @@ pub fn run() {
             app.manage(AppRuntime {
                 state_dir,
                 app_version,
+                is_v1_release: v1_mode,
                 lock: Mutex::new(()),
             });
             Ok(())
@@ -175,7 +220,8 @@ mod tests {
 
     #[test]
     fn shell_constants_match_core_identity() {
-        let info = AppIdentity::new("1.0.0", 1);
+        let info = AppIdentity::new("2.0.0", 2);
         assert_eq!(info.app_id, sample_notes_core::APP_ID);
+        assert_eq!(info.state_schema_version, 2);
     }
 }

@@ -1129,6 +1129,7 @@ class RunStateMachine:
         error_summary: str | None = None,
         manifest_sha256: str | None = None,
         metadata: Mapping[str, Any] | None = None,
+        environment: Mapping[str, Any] | None = None,
     ) -> TestRun:
         """Executes a validated lifecycle transition and records timestamped history."""
         if not isinstance(to_status, RunLifecycleStatus):
@@ -1193,6 +1194,27 @@ class RunStateMachine:
             if manifest_sha256 is not None
             else self._run.manifest_sha256
         )
+        if environment is not None:
+            next_env = _freeze_json_mapping(environment, field="environment")
+            adapter_val = next_env.get("sandbox_adapter")
+            if (
+                self._run.execution_mode is ExecutionMode.SIMULATED
+                and adapter_val == ExecutionMode.SANDBOX.value
+            ):
+                raise DomainValidationError(
+                    "environment.sandbox_adapter",
+                    "simulated execution mode must not declare 'windows-sandbox' as sandbox_adapter",
+                )
+            if (
+                self._run.execution_mode is ExecutionMode.SANDBOX
+                and adapter_val == ExecutionMode.SIMULATED.value
+            ):
+                raise DomainValidationError(
+                    "environment.sandbox_adapter",
+                    "windows-sandbox execution mode must not declare 'simulated' as sandbox_adapter",
+                )
+        else:
+            next_env = self._run.environment
 
         new_verdict = (
             EXPECTED_VERDICT_BY_TERMINAL_STATUS[to_status] if to_status.is_terminal else None
@@ -1210,7 +1232,7 @@ class RunStateMachine:
             execution_mode=self._run.execution_mode,
             started_at=self._run.started_at,
             finished_at=new_finished_at,
-            environment=self._run.environment,
+            environment=next_env,
             manifest_sha256=clean_manifest,
             error_code=clean_error_code,
             error_summary=clean_error_summary,
@@ -1336,6 +1358,7 @@ class RunStateMachine:
         *,
         occurred_at: datetime | str,
         manifest_sha256: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> TestRun:
         """Finalizes a `COLLECTING_EVIDENCE` run against plan completeness and R-07 rules."""
         normalized = _validate_and_normalize_assertions(
@@ -1343,6 +1366,25 @@ class RunStateMachine:
             run_id=self._run.id,
             plan=self._plan,
         )
+        extra_metadata = (
+            _freeze_json_mapping(metadata, field="metadata")
+            if metadata is not None
+            else MappingProxyType({})
+        )
+        reserved_keys = {
+            "summary",
+            "assertion_ids",
+            "plan_sha256",
+            "missing_required_assertion_ids",
+            "missing_optional_assertion_ids",
+        }
+        conflicting = sorted(set(extra_metadata) & reserved_keys)
+        if conflicting:
+            raise DomainValidationError(
+                f"metadata.{conflicting[0]}",
+                f"reserved finalization metadata key '{conflicting[0]}' cannot be overridden",
+                code="RESERVED_FINALIZATION_METADATA",
+            )
 
         if self._run.status is not RunLifecycleStatus.COLLECTING_EVIDENCE:
             raise IllegalStateTransitionError(
@@ -1383,14 +1425,17 @@ class RunStateMachine:
             error_code = "CONTINUITY_ASSERTION_FAILED"
             error_summary = f"{summary.required_failed} required assertion(s) failed."
 
-        metadata: dict[str, Any] = {
-            "summary": summary.to_dict(),
-            "assertion_ids": [item.assertion_id for item in normalized.results],
-        }
+        combined_metadata: dict[str, Any] = dict(extra_metadata)
+        combined_metadata.update(
+            {
+                "summary": summary.to_dict(),
+                "assertion_ids": [item.assertion_id for item in normalized.results],
+            }
+        )
         if self._plan is not None:
-            metadata["plan_sha256"] = self._plan.plan_sha256
-            metadata["missing_required_assertion_ids"] = list(normalized.missing_required_ids)
-            metadata["missing_optional_assertion_ids"] = list(normalized.missing_optional_ids)
+            combined_metadata["plan_sha256"] = self._plan.plan_sha256
+            combined_metadata["missing_required_assertion_ids"] = list(normalized.missing_required_ids)
+            combined_metadata["missing_optional_assertion_ids"] = list(normalized.missing_optional_ids)
 
         updated = self.transition(
             target_status,
@@ -1399,7 +1444,7 @@ class RunStateMachine:
             error_code=error_code,
             error_summary=error_summary,
             manifest_sha256=manifest_sha256,
-            metadata=metadata,
+            metadata=combined_metadata,
         )
         self._summary = summary
         self._assertion_results = normalized.results

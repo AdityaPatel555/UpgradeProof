@@ -28,7 +28,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-018 JSON record preservation (`DONE`, `#36`):** compare pre-upgrade baseline and post-upgrade JSON record collections by type-preserving stable IDs (`str` / `int`) and preserved fields under the v1 single-collection rule and confined quiescent staging.
 - **UP-019 Report JSON schema (`DONE`, `#38`):** versioned v1 Draft 2020-12 envelope (`packages/reports/upgradeproof.report.v1.schema.json`), valid/invalid golden fixtures, conformance tests, and formal specification in `docs/REPORT_SCHEMA.md`.
 - **UP-020 JSON exporter (`DONE`, `#40`):** canonical v1 JSON report exporter (`upgradeproof.reporting`), explicit schema config/caching, cross-model/evidence consistency checks, allowlisted privacy boundaries, Draft 2020-12 + RFC 3339 `FormatChecker` validation, and deterministic serialization.
-- **UP-021 Fake Sandbox adapter:** all results explicitly SIMULATED.
+- **UP-021 Fake Sandbox adapter (`DONE`, `#42`):** deterministic non-executing `FakeSandboxAdapter` (`upgradeproof.testing.fake_adapters`), atomic precondition checks (including empty-plan rejection), legal simulated lifecycle with injectable UTC clock, `SKIPPED` planned assertions with `SIMULATED` terminal status/verdict and `sandbox_adapter="simulated"`, and `ReportExporter` integration.
 
 ## M2 — Host / Sandbox
 - **UP-022 Preflight model:** READY / DEGRADED / BLOCKED capabilities.

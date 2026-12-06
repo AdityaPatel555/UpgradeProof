@@ -1,0 +1,142 @@
+{
+  "report_schema_version": 1,
+  "run": {
+    "id": "run_01JINFRA0004",
+    "status": "INFRASTRUCTURE_ERROR",
+    "verdict": "ERROR",
+    "execution_mode": "windows-sandbox",
+    "started_at": "2026-01-04T11:00:00Z",
+    "finished_at": "2026-01-04T11:03:00Z",
+    "duration_ms": 180000,
+    "error_code": "INCOMPLETE_ASSERTION_EVALUATION",
+    "error_summary": "Incomplete assertion evaluation; missing required planned assertion(s): records-preserved."
+  },
+  "project": {
+    "id": "sample-notes-m0",
+    "name": "Sample Notes",
+    "application_id": "com.upgradeproof.samplenotes"
+  },
+  "upgrade": {
+    "from_version": "1.0.0",
+    "to_version": "2.0.0",
+    "from_artifact_sha256": "sha256:5a9cda563304131695cadd29ae14ac8e4579ec80da9ac84cefa07bd54a08d550",
+    "to_artifact_sha256": "sha256:8de97d6682883ef3b6318878f83be966dfa45d48bc0b22c1a8f89ba6fc6eaefb",
+    "from_installer_adapter": "tauri-nsis",
+    "to_installer_adapter": "tauri-nsis"
+  },
+  "environment": {
+    "host_os": "Windows 11 Pro",
+    "host_build": "10.0.26300",
+    "sandbox_adapter": "windows-sandbox",
+    "sandbox_network": "disabled",
+    "engine_version": "0.1.0"
+  },
+  "contract": {
+    "schema_version": 1,
+    "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "summary": {
+    "total_assertions": 3,
+    "required_passed": 1,
+    "required_failed": 0,
+    "required_blocked": 0,
+    "required_error": 1,
+    "required_skipped": 0,
+    "optional_passed": 0,
+    "optional_failed": 0,
+    "optional_blocked": 1,
+    "optional_error": 0,
+    "optional_skipped": 0
+  },
+  "assertions": [
+    {
+      "id": "asr_schema_version_updated_a1b2c3d4",
+      "assertion_id": "schema-version-updated",
+      "status": "PASS",
+      "required": true,
+      "expected": 2,
+      "observed": 2,
+      "message": "JSON path '$.schema_version' in 'state/after.json' matched expected value.",
+      "evidence_ids": [
+        "art_infra_after"
+      ],
+      "duration_ms": 7
+    },
+    {
+      "id": "asr_missing_records-preserved",
+      "assertion_id": "records-preserved",
+      "status": "ERROR",
+      "required": true,
+      "expected": {
+        "evaluated": true,
+        "assertion_type": "json_record_set_preserved"
+      },
+      "observed": null,
+      "message": "Required planned assertion 'records-preserved' (json_record_set_preserved) was not evaluated; missing result treated as ERROR.",
+      "evidence_ids": []
+    },
+    {
+      "id": "asr_optional_extra_file_99887766",
+      "assertion_id": "optional-extra-file",
+      "status": "BLOCKED",
+      "required": false,
+      "expected": {
+        "path": "<rejected-unsafe-path>",
+        "assertion_type": "file_exists",
+        "exists": true,
+        "object_type": "file"
+      },
+      "observed": {
+        "blocked": true,
+        "reason_code": "SYMLINK_OR_REPARSE_POINT",
+        "detail": "Guest output path resolved through a disallowed reparse point."
+      },
+      "message": "Optional check blocked because guest output path resolved through a disallowed reparse point.",
+      "evidence_ids": [
+        "art_infra_rejected"
+      ],
+      "duration_ms": 1
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "art_infra_after",
+      "run_id": "run_01JINFRA0004",
+      "kind": "state_snapshot",
+      "relative_path": "evidence/state/after.json",
+      "sha256": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+      "size_bytes": 4608,
+      "media_type": "application/json",
+      "trusted_status": "validated",
+      "created_at": "2026-01-04T11:02:45Z"
+    },
+    {
+      "id": "art_infra_log",
+      "run_id": "run_01JINFRA0004",
+      "kind": "log",
+      "relative_path": "logs/guest-bootstrap.log",
+      "sha256": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+      "size_bytes": 512,
+      "media_type": "text/plain",
+      "trusted_status": "untrusted",
+      "created_at": "2026-01-04T11:02:50Z"
+    },
+    {
+      "id": "art_infra_rejected",
+      "run_id": "run_01JINFRA0004",
+      "kind": "other",
+      "relative_path": "evidence/suspicious-link.bin",
+      "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size_bytes": 0,
+      "media_type": "application/octet-stream",
+      "trusted_status": "rejected",
+      "created_at": "2026-01-04T11:02:55Z"
+    }
+  ],
+  "limitations": [
+    "Rejected guest artifact 'evidence/suspicious-link.bin' failed reparse-point confinement and was excluded from trust validation."
+  ],
+  "integrity": {
+    "manifest_sha256": null
+  }
+}

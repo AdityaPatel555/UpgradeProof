@@ -26,7 +26,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-016 File assertion adapter (`DONE`, `#32`):** exists / not exists / streamed SHA-256 / size bounds under confined quiescent staging.
 - **UP-017 JSON assertion adapter (`DONE`, `#34`):** path exists / equals / array count with strict UTF-8/JSON parsing, restricted v1 JSONPath, and bounded reads under confined quiescent staging.
 - **UP-018 JSON record preservation (`DONE`, `#36`):** compare pre-upgrade baseline and post-upgrade JSON record collections by type-preserving stable IDs (`str` / `int`) and preserved fields under the v1 single-collection rule and confined quiescent staging.
-- **UP-019 Report JSON schema:** versioned envelope and golden fixtures.
+- **UP-019 Report JSON schema (`DONE`, `#38`):** versioned v1 Draft 2020-12 envelope (`packages/reports/upgradeproof.report.v1.schema.json`), valid/invalid golden fixtures, conformance tests, and formal specification in `docs/REPORT_SCHEMA.md`.
 - **UP-020 JSON exporter:** canonical report.
 - **UP-021 Fake Sandbox adapter:** all results explicitly SIMULATED.
 

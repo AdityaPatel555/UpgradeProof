@@ -1,10 +1,19 @@
-//! Crash-safe JSON persistence helpers for `Sample Notes` v1 and v2 state files.
+//! Crash-safe JSON persistence and backup restoration for `Sample Notes` v1 and v2 state files.
 //!
-//! Writes serialize and flush to a unique same-directory staging file first, preserve
-//! an intact backup (`<file>.bak`) whenever replacing an existing file, and perform
-//! replacement without deleting the target file beforehand. This eliminates the
-//! delete-before-rename data-loss window, while acknowledging that user-space file
-//! operations do not prove full hardware power-loss durability across storage caches.
+//! Normal writes (`write_json_file_atomic`) serialize and flush (`sync_all`) to a unique
+//! same-directory staging file first, snapshot any existing target into `<file>.bak` via a staged
+//! synced write, and replace the target without deleting it beforehand.
+//!
+//! Backup restoration (`recover_backup_if_needed`) uses a dedicated path: when the primary file
+//! is missing or syntactically corrupted (non-UTF-8 or invalid JSON) and `<file>.bak` validates
+//! as v1 or v2 state, it writes and flushes the validated backup into a unique same-directory
+//! staging file, replaces the primary directly without rotating the corrupted primary over
+//! `<file>.bak`, verifies the restored primary on disk, and deletes `<file>.bak` only after
+//! verification succeeds. If restoration fails at any point, `<file>.bak` is preserved intact.
+//!
+//! Boundary: user-space `sync_all()` + single-call OS rename eliminates the delete-before-rename
+//! and recovery-backup-clobber windows, while not claiming hardware power-loss durability across
+//! un-flushed storage caches or directory metadata where unsupported (such as Windows filesystems).
 
 use std::fs;
 use std::io::{self, Write};
@@ -84,11 +93,7 @@ fn write_bytes_crash_safe(
     bytes: &[u8],
     ops: &dyn ReplacementOps,
 ) -> Result<PathBuf, StateError> {
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    ensure_parent_dir(target)?;
 
     let staging = unique_staging_path(target, "stage");
     if let Err(err) = ops.write_synced(&staging, bytes) {
@@ -171,23 +176,95 @@ fn parse_and_validate_state_str(raw: &str) -> Result<PersistedState, StateError>
     }
 }
 
-/// Restores `target` from `<target>.bak` if `target` is missing or JSON-corrupted and the
-/// backup parses as valid v1 or v2 state. Cleans up stale `.bak` once `target` is valid.
-pub fn recover_backup_if_needed(target: &Path) -> Result<bool, StateError> {
+fn read_and_validate_state_bytes(
+    bytes: &[u8],
+    context: &str,
+) -> Result<PersistedState, StateError> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| StateError::Validation(format!("{context} is not valid UTF-8: {err}")))?;
+    parse_and_validate_state_str(raw)
+}
+
+fn ensure_parent_dir(target: &Path) -> Result<(), StateError> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_backup_crash_safe(
+    target: &Path,
+    backup: &Path,
+    ops: &dyn ReplacementOps,
+) -> Result<bool, StateError> {
+    // 1. Read and validate the existing backup before creating or mutating any files.
+    let backup_bytes = fs::read(backup)?;
+    let expected_state = read_and_validate_state_bytes(&backup_bytes, "backup file")?;
+
+    // 2-3. Write validated backup contents into a unique same-directory staging file and flush it.
+    ensure_parent_dir(target)?;
+    let staging = unique_staging_path(target, "restore");
+    if let Err(err) = ops.write_synced(&staging, &backup_bytes) {
+        let _ = fs::remove_file(&staging);
+        return Err(err.into());
+    }
+
+    // 4. Replace the missing or corrupted primary directly without rotating it over `.bak`.
+    if let Err(err) = ops.replace_existing(&staging, target) {
+        let _ = fs::remove_file(&staging);
+        return Err(err.into());
+    }
+
+    // 5. Read back and verify the restored primary before removing the backup.
+    let restored_bytes = match fs::read(target) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_file(&staging);
+            return Err(err.into());
+        }
+    };
+    let restored_state = match read_and_validate_state_bytes(&restored_bytes, "restored primary") {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = fs::remove_file(&staging);
+            return Err(err);
+        }
+    };
+    if restored_bytes != backup_bytes || restored_state != expected_state {
+        let _ = fs::remove_file(&staging);
+        return Err(StateError::Validation(
+            "restored primary does not match validated backup".to_string(),
+        ));
+    }
+
+    // 6. Remove `.bak` only after successful restoration and verification.
+    let _ = fs::remove_file(backup);
+    Ok(true)
+}
+
+fn recover_backup_if_needed_with_ops(
+    target: &Path,
+    ops: &dyn ReplacementOps,
+) -> Result<bool, StateError> {
     let backup = replacement_backup_path(target);
     if !backup.exists() {
         return Ok(false);
     }
 
-    let primary_needs_recovery = match fs::read_to_string(target) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(_) => {
-                // Primary JSON is intact; remove stale backup if primary validates cleanly.
-                if parse_and_validate_state_str(&raw).is_ok() {
-                    let _ = fs::remove_file(&backup);
+    let primary_needs_recovery = match fs::read(target) {
+        Ok(raw_bytes) => match std::str::from_utf8(&raw_bytes) {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(_) => {
+                    // Primary JSON is intact; remove stale backup only if primary validates cleanly.
+                    if parse_and_validate_state_str(raw).is_ok() {
+                        let _ = fs::remove_file(&backup);
+                    }
+                    false
                 }
-                false
-            }
+                Err(_) => true,
+            },
             Err(_) => true,
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
@@ -198,11 +275,17 @@ pub fn recover_backup_if_needed(target: &Path) -> Result<bool, StateError> {
         return Ok(false);
     }
 
-    let backup_raw = fs::read_to_string(&backup)?;
-    parse_and_validate_state_str(&backup_raw)?;
-    write_bytes_crash_safe(target, backup_raw.as_bytes(), &StdReplacementOps)?;
-    let _ = fs::remove_file(&backup);
-    Ok(true)
+    restore_backup_crash_safe(target, &backup, ops)
+}
+
+/// Restores `target` from `<target>.bak` if `target` is missing or corrupted (non-UTF-8 or
+/// invalid JSON) and `<target>.bak` validates as v1 or v2 state.
+///
+/// Uses a dedicated staging-and-verify path that never overwrites `<target>.bak` with corrupted
+/// primary contents, preserving `<target>.bak` if restoration fails at any step. Cleans up stale
+/// `<target>.bak` once `target` validates cleanly.
+pub fn recover_backup_if_needed(target: &Path) -> Result<bool, StateError> {
+    recover_backup_if_needed_with_ops(target, &StdReplacementOps)
 }
 
 /// Atomically writes `StateV1` as pretty JSON to `state_dir/state.json`.
@@ -307,6 +390,7 @@ mod tests {
     struct FaultyOps {
         fail_write_call: Option<usize>,
         fail_replace_call: Option<usize>,
+        noop_replace_call: Option<usize>,
         write_calls: Cell<usize>,
         replace_calls: Cell<usize>,
     }
@@ -316,6 +400,17 @@ mod tests {
             Self {
                 fail_write_call,
                 fail_replace_call,
+                noop_replace_call: None,
+                write_calls: Cell::new(0),
+                replace_calls: Cell::new(0),
+            }
+        }
+
+        fn with_noop_replace(noop_replace_call: usize) -> Self {
+            Self {
+                fail_write_call: None,
+                fail_replace_call: None,
+                noop_replace_call: Some(noop_replace_call),
                 write_calls: Cell::new(0),
                 replace_calls: Cell::new(0),
             }
@@ -344,6 +439,10 @@ mod tests {
                     io::ErrorKind::PermissionDenied,
                     "injected replacement failure",
                 ));
+            }
+            if self.noop_replace_call == Some(call) {
+                let _ = fs::remove_file(from);
+                return Ok(());
             }
             StdReplacementOps.replace_existing(from, to)
         }
@@ -479,34 +578,231 @@ mod tests {
         assert_eq!(loaded, initial);
     }
 
+    fn leftover_tmp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp"))
+            .collect()
+    }
+
     #[test]
-    fn recovery_restores_missing_or_corrupt_primary_from_valid_backup() {
-        let guard = TempDirGuard::new("backup_recovery");
-        let initial = sample_v1_with_note("Recoverable note");
+    fn recovery_restores_missing_primary_from_valid_backup() {
+        let guard = TempDirGuard::new("recover_missing_primary");
+        let initial = sample_v1_with_note("Recoverable missing primary");
         let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
         let backup = replacement_backup_path(&target);
 
         let initial_bytes = fs::read(&target).expect("read initial");
         fs::write(&backup, &initial_bytes).expect("seed backup");
+        fs::remove_file(&target).expect("remove primary");
 
-        // Case 1: primary missing
-        fs::remove_file(&target).expect("simulate missing primary");
-        let recovered = init_or_load_v1(&guard.0, "1.0.0").expect("recover missing primary");
-        assert_eq!(recovered, initial);
-        assert!(target.exists());
+        let recovered = recover_backup_if_needed(&target).expect("recover missing primary");
+        assert!(recovered);
+        assert_eq!(load_state_v1(&guard.0).expect("load recovered"), initial);
         assert!(!backup.exists());
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+    }
 
-        // Case 2: primary truncated/corrupt JSON while valid backup exists
-        fs::write(&backup, &initial_bytes).expect("re-seed backup");
+    #[test]
+    fn recovery_restores_corrupted_primary_from_valid_backup() {
+        let guard = TempDirGuard::new("recover_corrupt_primary");
+        let initial = sample_v1_with_note("Recoverable corrupt primary");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        fs::write(&backup, &initial_bytes).expect("seed backup");
         fs::write(&target, b"{\"schema_version\": 1, \"truncated\":").expect("corrupt primary");
-        let recovered_any = load_any_state(&guard.0).expect("recover corrupt primary");
-        assert_eq!(recovered_any, PersistedState::V1(initial));
+
+        let recovered = load_any_state(&guard.0).expect("recover corrupt primary");
+        assert_eq!(recovered, PersistedState::V1(initial.clone()));
         assert!(!backup.exists());
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+
+        // Non-UTF-8 byte corruption also triggers dedicated recovery.
+        fs::write(&backup, &initial_bytes).expect("re-seed backup");
+        fs::write(&target, [0xff, 0xfe, 0x00, 0x80]).expect("write non-utf8 primary");
+        let recovered_bin = load_state_v1(&guard.0).expect("recover binary-corrupt primary");
+        assert_eq!(recovered_bin, initial);
+        assert!(!backup.exists());
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+    }
+
+    #[test]
+    fn failed_recovery_replacement_preserves_valid_backup() {
+        let guard = TempDirGuard::new("recover_fail_replace");
+        let initial = sample_v1_with_note("Valid backup must survive replace failure");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        let corrupt_bytes = b"{\"schema_version\": 1, \"corrupt\":";
+        fs::write(&backup, &initial_bytes).expect("seed valid backup");
+        fs::write(&target, corrupt_bytes).expect("corrupt primary");
+
+        let ops = FaultyOps::new(None, Some(1));
+        let err = recover_backup_if_needed_with_ops(&target, &ops)
+            .expect_err("injected replacement failure must abort recovery");
+        assert!(err.to_string().contains("injected replacement failure"));
+        assert_eq!(ops.write_calls.get(), 1);
+        assert_eq!(ops.replace_calls.get(), 1);
+
+        assert_eq!(
+            fs::read(&backup).expect("backup still readable"),
+            initial_bytes,
+            "valid backup must never be overwritten by corrupted primary"
+        );
+        assert_eq!(
+            fs::read(&target).expect("primary still readable"),
+            corrupt_bytes
+        );
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+
+        // A subsequent clean recovery succeeds because `.bak` remained intact.
+        assert!(recover_backup_if_needed(&target).expect("subsequent recovery succeeds"));
+        assert_eq!(load_state_v1(&guard.0).expect("load recovered"), initial);
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn failed_recovery_staging_write_preserves_valid_backup() {
+        let guard = TempDirGuard::new("recover_fail_stage");
+        let initial = sample_v1_with_note("Valid backup must survive staging write failure");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        let corrupt_bytes = b"not-json-at-all";
+        fs::write(&backup, &initial_bytes).expect("seed valid backup");
+        fs::write(&target, corrupt_bytes).expect("corrupt primary");
+
+        let ops = FaultyOps::new(Some(1), None);
+        let err = recover_backup_if_needed_with_ops(&target, &ops)
+            .expect_err("injected staging write failure must abort recovery");
+        assert!(err.to_string().contains("injected write failure"));
+        assert_eq!(ops.write_calls.get(), 1);
+        assert_eq!(ops.replace_calls.get(), 0);
+
+        assert_eq!(
+            fs::read(&backup).expect("backup preserved"),
+            initial_bytes,
+            "valid backup must remain intact when staging write fails"
+        );
+        assert_eq!(fs::read(&target).expect("primary untouched"), corrupt_bytes);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+
+        assert!(recover_backup_if_needed(&target).expect("recovery still succeeds"));
+        assert_eq!(load_state_v1(&guard.0).expect("load recovered"), initial);
+    }
+
+    #[test]
+    fn failed_recovery_verification_preserves_valid_backup() {
+        let guard = TempDirGuard::new("recover_fail_verify");
+        let initial = sample_v1_with_note("Valid backup survives unapplied replacement");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        let corrupt_bytes = b"{\"broken\":";
+        fs::write(&backup, &initial_bytes).expect("seed valid backup");
+        fs::write(&target, corrupt_bytes).expect("corrupt primary");
+
+        let ops = FaultyOps::with_noop_replace(1);
+        let err = recover_backup_if_needed_with_ops(&target, &ops)
+            .expect_err("verification must fail if primary remained corrupted");
+        assert!(matches!(err, StateError::Json(_)));
+        assert_eq!(fs::read(&backup).expect("backup preserved"), initial_bytes);
+        assert_eq!(fs::read(&target).expect("primary untouched"), corrupt_bytes);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_readonly_primary_recovery_failure_preserves_valid_backup() {
+        let guard = TempDirGuard::new("recover_readonly_primary");
+        let initial = sample_v1_with_note("Valid backup survives readonly primary");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        let corrupt_bytes = b"{\"corrupt\":";
+        fs::write(&backup, &initial_bytes).expect("seed valid backup");
+        fs::write(&target, corrupt_bytes).expect("corrupt primary");
+
+        let orig_perms = fs::metadata(&target).expect("metadata").permissions();
+        let mut readonly_perms = orig_perms.clone();
+        readonly_perms.set_readonly(true);
+        fs::set_permissions(&target, readonly_perms).expect("set readonly");
+
+        let err = recover_backup_if_needed(&target)
+            .expect_err("replacing read-only corrupted primary on Windows must fail");
+        assert!(matches!(err, StateError::Io(_)));
+        assert_eq!(fs::read(&backup).expect("backup preserved"), initial_bytes);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+
+        fs::set_permissions(&target, orig_perms).expect("restore permissions");
+        assert!(recover_backup_if_needed(&target).expect("recovery succeeds after chmod"));
+        assert_eq!(load_state_v1(&guard.0).expect("load recovered"), initial);
+    }
+
+    #[test]
+    fn valid_primary_removes_stale_backup_without_overwriting_primary() {
+        let guard = TempDirGuard::new("stale_backup");
+        let current = sample_v1_with_note("Current valid primary");
+        let stale = sample_v1_with_note("Stale older backup");
+        let target = save_state_v1_atomic(&guard.0, &current).expect("save current");
+        let backup = replacement_backup_path(&target);
+
+        let mut stale_json = serde_json::to_string_pretty(&stale).expect("serialize stale");
+        stale_json.push('\n');
+        fs::write(&backup, stale_json.as_bytes()).expect("seed stale backup");
+
+        let recovered = recover_backup_if_needed(&target).expect("check recovery");
+        assert!(!recovered);
+        assert!(!backup.exists(), "stale backup should be cleaned up");
+        assert_eq!(load_state_v1(&guard.0).expect("load current"), current);
+    }
+
+    #[test]
+    fn invalid_backup_with_corrupted_primary_preserves_both_and_errors() {
+        let guard = TempDirGuard::new("invalid_backup");
+        let target = state_file_path(&guard.0);
+        let backup = replacement_backup_path(&target);
+        let corrupt_primary = b"{\"primary\":";
+
+        // Case 1: syntactically invalid JSON backup
+        let corrupt_backup = b"{\"backup\":";
+        fs::write(&target, corrupt_primary).expect("write corrupt primary");
+        fs::write(&backup, corrupt_backup).expect("write corrupt backup");
+
+        let err = recover_backup_if_needed(&target).expect_err("corrupt backup must fail");
+        assert!(matches!(err, StateError::Json(_)));
+        assert_eq!(fs::read(&backup).expect("backup kept"), corrupt_backup);
+        assert_eq!(fs::read(&target).expect("primary kept"), corrupt_primary);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+
+        // Case 2: syntactically valid JSON backup with invalid domain state (wrong app_id)
+        let mut bad_domain = sample_v1_with_note("Bad domain backup");
+        bad_domain.app_id = "com.example.wrong".to_string();
+        let bad_domain_bytes =
+            serde_json::to_vec_pretty(&bad_domain).expect("serialize bad domain");
+        fs::write(&backup, &bad_domain_bytes).expect("write domain-invalid backup");
+
+        let domain_err =
+            recover_backup_if_needed(&target).expect_err("domain-invalid backup must fail");
+        assert!(matches!(domain_err, StateError::Validation(_)));
+        assert_eq!(fs::read(&backup).expect("backup kept"), bad_domain_bytes);
+        assert_eq!(fs::read(&target).expect("primary kept"), corrupt_primary);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
     }
 
     #[test]
     fn rejects_wrong_schema_version_on_load() {
         let guard = TempDirGuard::new("wrong_schema_v1");
+        let target = state_file_path(&guard.0);
+        let backup = replacement_backup_path(&target);
         let bad = serde_json::json!({
             "schema_version": 99,
             "app_id": crate::APP_ID,
@@ -515,7 +811,8 @@ mod tests {
             "folders": [],
             "records": []
         });
-        fs::write(state_file_path(&guard.0), bad.to_string()).expect("write bad state");
+        let bad_bytes = serde_json::to_vec_pretty(&bad).expect("serialize v99");
+        fs::write(&target, &bad_bytes).expect("write bad state");
 
         let err = load_state_v1(&guard.0).expect_err("expected unsupported schema version");
         assert!(matches!(
@@ -525,5 +822,60 @@ mod tests {
                 actual: 99
             }
         ));
+
+        // Wrong but validly encoded schema version in primary must not be overwritten by `.bak`
+        // and must not delete `.bak` either.
+        let valid_v1 = sample_v1_with_note("Older v1 backup");
+        let valid_v1_bytes = serde_json::to_vec_pretty(&valid_v1).expect("serialize v1");
+        fs::write(&backup, &valid_v1_bytes).expect("seed v1 backup");
+
+        assert!(!recover_backup_if_needed(&target).expect("valid JSON v99 skips recovery"));
+        assert_eq!(fs::read(&target).expect("primary unchanged"), bad_bytes);
+        assert_eq!(fs::read(&backup).expect("backup preserved"), valid_v1_bytes);
+        let err_with_bak = load_any_state(&guard.0).expect_err("v99 must still reject");
+        assert!(matches!(
+            err_with_bak,
+            StateError::UnsupportedSchemaVersion {
+                expected: 2,
+                actual: 99
+            }
+        ));
+
+        // Corrupted primary + wrong-schema-version backup rejects without destroying backup.
+        fs::write(&target, b"{\"corrupt\":").expect("corrupt primary");
+        fs::write(&backup, &bad_bytes).expect("write v99 backup");
+        let bak_err = recover_backup_if_needed(&target).expect_err("v99 backup must be rejected");
+        assert!(matches!(
+            bak_err,
+            StateError::UnsupportedSchemaVersion {
+                expected: 2,
+                actual: 99
+            }
+        ));
+        assert_eq!(fs::read(&backup).expect("v99 backup preserved"), bad_bytes);
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+    }
+
+    #[test]
+    fn successful_recovery_followed_by_normal_write() {
+        let guard = TempDirGuard::new("recover_then_write");
+        let initial = sample_v1_with_note("Recovered note");
+        let target = save_state_v1_atomic(&guard.0, &initial).expect("initial save");
+        let backup = replacement_backup_path(&target);
+
+        let initial_bytes = fs::read(&target).expect("read initial");
+        fs::write(&backup, &initial_bytes).expect("seed backup");
+        fs::write(&target, b"{\"corrupted\":").expect("corrupt primary");
+
+        let loaded_recovered = load_state_v1(&guard.0).expect("recover and load");
+        assert_eq!(loaded_recovered, initial);
+        assert!(!backup.exists());
+
+        let next_state = sample_v1_with_note("Post-recovery normal write");
+        save_state_v1_atomic(&guard.0, &next_state).expect("normal write after recovery");
+
+        assert!(!backup.exists());
+        assert!(leftover_tmp_files(&guard.0).is_empty());
+        assert_eq!(load_state_v1(&guard.0).expect("load updated"), next_state);
     }
 }

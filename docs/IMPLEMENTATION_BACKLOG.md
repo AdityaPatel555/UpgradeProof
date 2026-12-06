@@ -19,7 +19,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 - **UP-012 Path validator (`DONE`, `#14`):** reject absolute, traversal, UNC, device and reparse escapes.
 - **UP-013 Python domain models (`DONE`, `#20`):** project / release / run / assertion / status types.
 - **UP-014 Test planner (`DONE`, `#22`):** deterministic plan; no target execution while planning.
-- **UP-015 Run state machine:** legal transitions and terminal states.
+- **UP-015 Run state machine (`DONE`, `#24`):** legal transitions and terminal states.
 - **UP-016 File assertion adapter:** exists / not exists / hash / size.
 - **UP-017 JSON assertion adapter:** path exists / equals / array count.
 - **UP-018 JSON record preservation:** compare stable IDs and selected fields.

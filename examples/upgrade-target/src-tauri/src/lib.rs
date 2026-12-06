@@ -37,7 +37,7 @@ fn is_v1_release(app_version: &str) -> bool {
     cfg!(feature = "mode-v1") || app_version.starts_with("1.")
 }
 
-fn parse_launch_args<I, S>(args: I) -> LaunchArgs
+fn parse_launch_args<I, S>(args: I) -> Result<LaunchArgs, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -50,18 +50,22 @@ where
         match arg.as_ref() {
             "--headless-init" => headless_init = true,
             "--state-dir" => {
-                if let Some(val) = iter.next() {
-                    state_dir_override = Some(PathBuf::from(val.as_ref()));
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--state-dir requires a directory path".to_string())?;
+                if val.as_ref().trim().is_empty() {
+                    return Err("--state-dir path must not be empty".to_string());
                 }
+                state_dir_override = Some(PathBuf::from(val.as_ref()));
             }
             _ => {}
         }
     }
 
-    LaunchArgs {
+    Ok(LaunchArgs {
         state_dir_override,
         headless_init,
-    }
+    })
 }
 
 fn init_or_load_for_release(
@@ -165,7 +169,7 @@ fn add_note(
 /// Starts the Sample Notes Tauri application shell.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let launch_args = parse_launch_args(std::env::args());
+    let launch_args = parse_launch_args(std::env::args()).expect("invalid launch arguments");
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -207,12 +211,20 @@ mod tests {
             "--headless-init",
             "--state-dir",
             "C:\\temp\\run1",
-        ]);
+        ])
+        .expect("valid launch args");
         assert!(parsed.headless_init);
         assert_eq!(
             parsed.state_dir_override,
             Some(PathBuf::from("C:\\temp\\run1"))
         );
+    }
+
+    #[test]
+    fn parse_launch_args_rejects_missing_state_dir_value() {
+        let err = parse_launch_args(["sample-notes.exe", "--state-dir"])
+            .expect_err("missing --state-dir value must fail");
+        assert!(err.contains("--state-dir"));
     }
 
     #[test]

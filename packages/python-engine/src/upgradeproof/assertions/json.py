@@ -1,9 +1,10 @@
-"""JSON assertion adapter evaluating confined staging JSON evidence (UP-017).
+"""JSON assertion adapter evaluating confined staging JSON evidence (UP-017, UP-018).
 
-Evaluates the three single-input v1 JSON assertion types:
+Evaluates the four v1 JSON assertion types:
 - `json_path_exists`
 - `json_path_equals`
 - `json_array_count_equals`
+- `json_record_set_preserved`
 
 Design & security boundaries:
 - Reuses UP-016 path-confinement and result primitives (`resolve_confined_assertion_path`,
@@ -36,7 +37,7 @@ import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from upgradeproof.assertions.base import (
     BlockedPathError,
@@ -53,6 +54,7 @@ from upgradeproof.domain.errors import DomainValidationError
 from upgradeproof.domain.models import (
     AssertionResult,
     validate_identifier,
+    validate_non_empty_text,
     validate_strict_bool,
     validate_strict_int,
 )
@@ -63,6 +65,9 @@ from upgradeproof.security.paths import PathValidationError, is_reparse_or_symli
 DEFAULT_MAX_JSON_BYTES: int = 4_194_304  # 4 MiB conservative default input size cap
 DEFAULT_JSON_READ_CHUNK_SIZE: int = 65_536  # 64 KiB bounded read buffer
 MAX_JSON_PATH_LENGTH: int = 256  # Aligned with upgradeproof.contract.v1.schema.json
+MAX_IDENTITY_KEY_LENGTH: int = 256  # Aligned with upgradeproof.contract.v1.schema.json
+MAX_PRESERVE_FIELD_LENGTH: int = 256  # Aligned with upgradeproof.contract.v1.schema.json
+MAX_RECORD_DIAGNOSTIC_EXAMPLES: int = 5
 MAX_OBSERVED_PREVIEWS: int = 5
 MAX_OBSERVED_COUNTS: int = 16
 MAX_PREVIEW_CHARS: int = 160
@@ -75,6 +80,7 @@ JSON_ASSERTION_TYPES: frozenset[AssertionType] = frozenset(
         AssertionType.JSON_PATH_EXISTS,
         AssertionType.JSON_PATH_EQUALS,
         AssertionType.JSON_ARRAY_COUNT_EQUALS,
+        AssertionType.JSON_RECORD_SET_PRESERVED,
     }
 )
 
@@ -707,17 +713,105 @@ def _error_expected_placeholder(
     assertion_type: AssertionType,
     rel_path: str | None,
     json_path: str | None = None,
+    *,
+    baseline_path: str | None = None,
+    identity_key: str | None = None,
+    preserve_fields: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     if assertion_type is AssertionType.JSON_PATH_EXISTS:
         return {"input": rel_path, "json_path": json_path, "exists": True}
     if assertion_type is AssertionType.JSON_PATH_EQUALS:
         return {"input": rel_path, "json_path": json_path, "expected": None}
+    if assertion_type is AssertionType.JSON_RECORD_SET_PRESERVED:
+        return {
+            "input": rel_path,
+            "baseline": baseline_path,
+            "record_collection_path": json_path,
+            "identity_key": identity_key,
+            "preserve_fields": list(preserve_fields) if preserve_fields is not None else None,
+        }
     return {"input": rel_path, "json_path": json_path, "expected_count": None}
+
+
+def _safe_blocked_rel_path(params: Mapping[str, Any], field_name: str) -> str | None:
+    raw = params.get(field_name)
+    if field_name not in params or not isinstance(raw, str):
+        return None
+    try:
+        return validate_relative_path(raw).normalized_posix
+    except PathValidationError:
+        return "<rejected-unsafe-path>"
+
+
+def _validate_preserve_fields_param(params: Mapping[str, Any]) -> tuple[str, ...]:
+    if "preserve_fields" not in params:
+        raise DomainValidationError("preserve_fields", "requires 'preserve_fields' parameter")
+    raw_fields = params["preserve_fields"]
+    if not isinstance(raw_fields, (list, tuple)):
+        raise DomainValidationError(
+            "preserve_fields",
+            f"expected array of property names, got {type(raw_fields).__name__}",
+        )
+    if not raw_fields:
+        raise DomainValidationError("preserve_fields", "must contain at least one field name")
+
+    validated: list[str] = []
+    seen: set[str] = set()
+    for idx, raw_field in enumerate(raw_fields):
+        clean_field = validate_non_empty_text(
+            raw_field,
+            field=f"preserve_fields[{idx}]",
+            max_length=MAX_PRESERVE_FIELD_LENGTH,
+        )
+        if clean_field in seen:
+            safe_dup = sanitize_assertion_message(repr(clean_field), max_length=64)
+            raise DomainValidationError(
+                f"preserve_fields[{idx}]",
+                f"duplicate preserved field {safe_dup}",
+            )
+        seen.add(clean_field)
+        validated.append(clean_field)
+    return tuple(validated)
 
 
 def _blocked_expected_payload(assertion: PlannedAssertion) -> dict[str, Any]:
     # Never echo an unvalidated path string that could mirror a host path.
-    payload: dict[str, Any] = {
+    if assertion.type is AssertionType.JSON_RECORD_SET_PRESERVED:
+        payload: dict[str, Any] = {
+            "input": _safe_blocked_rel_path(assertion.params, "input"),
+            "baseline": _safe_blocked_rel_path(assertion.params, "baseline"),
+            "assertion_type": assertion.type.value,
+        }
+        raw_collection_path = assertion.params.get("record_collection_path")
+        if isinstance(raw_collection_path, str):
+            try:
+                payload["record_collection_path"] = parse_json_path(raw_collection_path).raw
+            except JsonPathError:
+                payload["record_collection_path"] = None
+        else:
+            payload["record_collection_path"] = None
+
+        raw_identity_key = assertion.params.get("identity_key")
+        try:
+            payload["identity_key"] = (
+                validate_non_empty_text(
+                    raw_identity_key,
+                    field="identity_key",
+                    max_length=MAX_IDENTITY_KEY_LENGTH,
+                )
+                if "identity_key" in assertion.params
+                else None
+            )
+        except DomainValidationError:
+            payload["identity_key"] = None
+
+        try:
+            payload["preserve_fields"] = list(_validate_preserve_fields_param(assertion.params))
+        except DomainValidationError:
+            payload["preserve_fields"] = None
+        return payload
+
+    payload = {
         "input": "<rejected-unsafe-path>",
         "assertion_type": assertion.type.value,
     }
@@ -764,6 +858,14 @@ def _non_regular_label(load_result: JsonFileLoadResult) -> str:
     return load_result.detail or "special"
 
 
+def _file_kind_label(load_result: JsonFileLoadResult) -> str | None:
+    if load_result.kind is FileObjectKind.MISSING:
+        return None
+    if load_result.kind is FileObjectKind.REGULAR_FILE:
+        return "file"
+    return _non_regular_label(load_result)
+
+
 def _make_blocked_result(
     *,
     run_id: str,
@@ -798,19 +900,208 @@ def _make_error_result(
     expected: dict[str, Any],
     error_type: str,
     message: str,
+    extra_observed: Mapping[str, Any] | None = None,
 ) -> AssertionResult:
+    observed: dict[str, Any] = {"error": True, "error_type": error_type}
+    if extra_observed:
+        observed.update(extra_observed)
     return make_assertion_result(
         run_id=run_id,
         assertion=assertion,
         status=AssertionStatus.ERROR,
         expected=expected,
-        observed={"error": True, "error_type": error_type},
+        observed=observed,
         message=message,
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordIdentityKey:
+    """Type-preserving record identifier key (`integer` vs non-empty `string`)."""
+
+    kind: Literal["integer", "string"]
+    value: int | str
+
+    def sort_key(self) -> tuple[int, int, str]:
+        if self.kind == "integer":
+            return (0, int(self.value), "")
+        return (1, 0, str(self.value))
+
+
+@dataclass(frozen=True, slots=True)
+class _CollectionAnalysis:
+    """Analyzed record collection preserving duplicate occurrences and structural errors."""
+
+    record_count: int
+    records_by_key: dict[_RecordIdentityKey, list[tuple[int, Mapping[str, Any]]]]
+    unique_records: dict[_RecordIdentityKey, tuple[int, Mapping[str, Any]]]
+    duplicate_keys: tuple[_RecordIdentityKey, ...]
+    non_object_records: tuple[dict[str, Any], ...]
+    invalid_identities: tuple[dict[str, Any], ...]
+
+
+def _extract_record_identity(
+    record: Mapping[str, Any],
+    identity_key: str,
+) -> tuple[_RecordIdentityKey | None, dict[str, Any] | None]:
+    if identity_key not in record:
+        return None, {
+            "reason": "missing_identity_key",
+            "observed_type": None,
+            "preview": None,
+        }
+    raw_id = record[identity_key]
+    if isinstance(raw_id, bool):
+        return None, {
+            "reason": "invalid_identity_type",
+            "observed_type": "boolean",
+            "preview": format_bounded_json_preview(raw_id),
+        }
+    if isinstance(raw_id, int):
+        return _RecordIdentityKey("integer", raw_id), None
+    if isinstance(raw_id, str):
+        if raw_id == "":
+            return None, {
+                "reason": "empty_identity_string",
+                "observed_type": "string",
+                "preview": '""',
+            }
+        return _RecordIdentityKey("string", raw_id), None
+    return None, {
+        "reason": "invalid_identity_type",
+        "observed_type": json_type_label(raw_id),
+        "preview": format_bounded_json_preview(raw_id),
+    }
+
+
+def _analyze_record_collection(
+    records: Sequence[Any],
+    *,
+    side: Literal["baseline", "input"],
+    identity_key: str,
+) -> _CollectionAnalysis:
+    records_by_key: dict[_RecordIdentityKey, list[tuple[int, Mapping[str, Any]]]] = {}
+    non_object_records: list[dict[str, Any]] = []
+    invalid_identities: list[dict[str, Any]] = []
+
+    for idx, item in enumerate(records):
+        if not isinstance(item, Mapping):
+            non_object_records.append(
+                {
+                    "side": side,
+                    "index": idx,
+                    "observed_type": json_type_label(item),
+                    "preview": format_bounded_json_preview(item),
+                }
+            )
+            continue
+        parsed_key, invalid_info = _extract_record_identity(item, identity_key)
+        if parsed_key is None:
+            assert invalid_info is not None
+            invalid_identities.append({"side": side, "index": idx, **invalid_info})
+            continue
+        records_by_key.setdefault(parsed_key, []).append((idx, item))
+
+    unique_records = {
+        key: entries[0]
+        for key, entries in records_by_key.items()
+        if len(entries) == 1
+    }
+    duplicate_keys = tuple(
+        sorted(
+            (key for key, entries in records_by_key.items() if len(entries) > 1),
+            key=lambda key: key.sort_key(),
+        )
+    )
+    return _CollectionAnalysis(
+        record_count=len(records),
+        records_by_key=records_by_key,
+        unique_records=unique_records,
+        duplicate_keys=duplicate_keys,
+        non_object_records=tuple(non_object_records),
+        invalid_identities=tuple(invalid_identities),
+    )
+
+
+def _describe_non_regular_or_missing(role: str, loaded: JsonFileLoadResult) -> str:
+    if loaded.kind is FileObjectKind.MISSING:
+        return f"JSON {role} file '{loaded.relative_path}' does not exist"
+    return f"JSON {role} path '{loaded.relative_path}' is {_non_regular_label(loaded)}, expected regular file"
+
+
+def _describe_collection_resolution_issue(
+    role: str,
+    rel_path: str,
+    matches: Sequence[JsonPathMatch],
+) -> str | None:
+    if not matches:
+        return f"resolved no values in {role} '{rel_path}'"
+    if len(matches) == 1 and not isinstance(matches[0].value, (list, tuple)):
+        return f"resolved {json_type_label(matches[0].value)} instead of array in {role} '{rel_path}'"
+    return None
+
+
+def _compare_preserved_fields(
+    common_unique_keys: Sequence[_RecordIdentityKey],
+    baseline_unique: Mapping[_RecordIdentityKey, tuple[int, Mapping[str, Any]]],
+    input_unique: Mapping[_RecordIdentityKey, tuple[int, Mapping[str, Any]]],
+    preserve_fields: Sequence[str],
+) -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
+    missing_field_count = 0
+    changed_field_count = 0
+    missing_field_examples: list[dict[str, Any]] = []
+    changed_field_examples: list[dict[str, Any]] = []
+
+    for key in common_unique_keys:
+        _, b_rec = baseline_unique[key]
+        _, i_rec = input_unique[key]
+        id_preview = format_bounded_json_preview(key.value)
+        for field_name in preserve_fields:
+            in_b = field_name in b_rec
+            in_i = field_name in i_rec
+            if not in_b or not in_i:
+                missing_field_count += 1
+                if len(missing_field_examples) < MAX_RECORD_DIAGNOSTIC_EXAMPLES:
+                    missing_in = (
+                        "both"
+                        if (not in_b and not in_i)
+                        else ("baseline" if not in_b else "input")
+                    )
+                    missing_field_examples.append(
+                        {
+                            "identity_type": key.kind,
+                            "identity_preview": id_preview,
+                            "field": field_name,
+                            "missing_in": missing_in,
+                        }
+                    )
+                continue
+
+            b_val = b_rec[field_name]
+            i_val = i_rec[field_name]
+            if not json_values_equal(b_val, i_val):
+                changed_field_count += 1
+                if len(changed_field_examples) < MAX_RECORD_DIAGNOSTIC_EXAMPLES:
+                    changed_field_examples.append(
+                        {
+                            "identity_type": key.kind,
+                            "identity_preview": id_preview,
+                            "field": field_name,
+                            "baseline_preview": format_bounded_json_preview(b_val),
+                            "input_preview": format_bounded_json_preview(i_val),
+                        }
+                    )
+
+    return (
+        missing_field_count,
+        changed_field_count,
+        missing_field_examples,
+        changed_field_examples,
+    )
+
+
 class JsonAssertionAdapter:
-    """Evaluates v1 JSON path and array count assertions against a quiescent staging root."""
+    """Evaluates v1 JSON path, array count, and record-preservation assertions against quiescent staging."""
 
     def __init__(
         self,
@@ -845,7 +1136,7 @@ class JsonAssertionAdapter:
         return JSON_ASSERTION_TYPES
 
     def supports(self, assertion_type: AssertionType) -> bool:
-        """Returns True when `assertion_type` is one of the v1 single-input JSON assertions."""
+        """Returns True when `assertion_type` is one of the supported v1 JSON assertions."""
         return assertion_type in JSON_ASSERTION_TYPES
 
     def evaluate(
@@ -876,62 +1167,35 @@ class JsonAssertionAdapter:
                 message=f"Assertion '{clean_assertion_id}' parameters must be a mapping.",
             )
 
-        raw_input = assertion.params.get("input")
-        if "input" not in assertion.params or not isinstance(raw_input, str):
-            return _make_error_result(
-                run_id=clean_run_id,
+        if assertion.type is AssertionType.JSON_RECORD_SET_PRESERVED:
+            return self._evaluate_record_set_preserved(
                 assertion=assertion,
-                expected=_error_expected_placeholder(assertion.type, None),
-                error_type="InvalidParameter",
-                message=(
-                    f"Assertion '{clean_assertion_id}' ({assertion.type.value}) "
-                    "requires a string 'input' parameter."
-                ),
+                clean_run_id=clean_run_id,
+                clean_assertion_id=clean_assertion_id,
+                staging_root=staging_root,
             )
 
-        try:
-            safe_path = validate_relative_path(raw_input)
-        except PathValidationError as exc:
-            return _make_blocked_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=_blocked_expected_payload(assertion),
-                reason_code="UNSAFE_PATH",
-                detail=exc.reason,
-                message=(
-                    f"Blocked assertion '{clean_assertion_id}' ({assertion.type.value}): "
-                    f"input path rejected ({exc.reason})."
-                ),
-            )
+        rel_path, input_err = self._validate_confined_param_path(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            field_name="input",
+            include_role_in_blocked=False,
+        )
+        if input_err is not None:
+            return input_err
+        assert rel_path is not None
 
-        rel_path = safe_path.normalized_posix
-
-        raw_json_path = assertion.params.get("json_path")
-        if "json_path" not in assertion.params or not isinstance(raw_json_path, str):
-            return _make_error_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=_error_expected_placeholder(assertion.type, rel_path),
-                error_type="InvalidParameter",
-                message=(
-                    f"Assertion '{clean_assertion_id}' ({assertion.type.value}) "
-                    "requires a string 'json_path' parameter."
-                ),
-            )
-
-        try:
-            parsed_path = parse_json_path(raw_json_path)
-        except JsonPathError as exc:
-            return _make_error_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=_error_expected_placeholder(assertion.type, rel_path),
-                error_type="InvalidParameter",
-                message=(
-                    f"Assertion '{clean_assertion_id}' has invalid 'json_path': "
-                    f"{exc.reason}"
-                ),
-            )
+        parsed_path, path_err = self._validate_json_path_param(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            field_name="json_path",
+            rel_input=rel_path,
+        )
+        if path_err is not None:
+            return path_err
+        assert parsed_path is not None
 
         expected_value: Any = None
         expected_count: int | None = None
@@ -1016,53 +1280,18 @@ class JsonAssertionAdapter:
                 "expected_count": expected_count,
             }
 
-        try:
-            loaded = load_confined_json_file(
-                staging_root,
-                rel_path,
-                max_bytes=self._max_json_bytes,
-                chunk_size=self._read_chunk_size,
-            )
-        except BlockedPathError as exc:
-            return _make_blocked_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=expected,
-                reason_code=exc.reason_code,
-                detail=exc.reason,
-                message=(
-                    f"Blocked assertion '{clean_assertion_id}' for '{rel_path}': "
-                    f"{exc.reason}."
-                ),
-            )
-        except JsonSizeLimitError as exc:
-            return _make_blocked_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=expected,
-                reason_code=exc.reason_code,
-                detail=exc.reason,
-                message=(
-                    f"Blocked assertion '{clean_assertion_id}' for '{rel_path}': "
-                    f"{exc.reason}."
-                ),
-                extra_observed={
-                    "max_bytes": exc.max_bytes,
-                    "observed_bytes": exc.observed_bytes,
-                },
-            )
-        except (StagingEvaluationError, JsonInputError) as exc:
-            reason_text = exc.reason if exc.reason.endswith(".") else f"{exc.reason}."
-            return _make_error_result(
-                run_id=clean_run_id,
-                assertion=assertion,
-                expected=expected,
-                error_type=exc.error_type,
-                message=(
-                    f"Error evaluating assertion '{clean_assertion_id}' for '{rel_path}': "
-                    f"{reason_text}"
-                ),
-            )
+        loaded_by_role, load_err = self._load_confined_role_files(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            staging_root=staging_root,
+            expected=expected,
+            targets=(("input", rel_path),),
+            include_role_in_observed=False,
+        )
+        if load_err is not None:
+            return load_err
+        loaded = loaded_by_role["input"]
 
         return self._build_outcome_result(
             run_id=clean_run_id,
@@ -1343,6 +1572,604 @@ class JsonAssertionAdapter:
                 "previews": _build_match_previews(mismatches),
                 "previews_truncated": len(mismatches) > MAX_OBSERVED_PREVIEWS,
             },
+            message=msg,
+        )
+
+    def _validate_confined_param_path(
+        self,
+        *,
+        assertion: PlannedAssertion,
+        clean_run_id: str,
+        clean_assertion_id: str,
+        field_name: str,
+        known_input_path: str | None = None,
+        include_role_in_blocked: bool = True,
+    ) -> tuple[str | None, AssertionResult | None]:
+        raw_val = assertion.params.get(field_name)
+        if field_name not in assertion.params or not isinstance(raw_val, str):
+            return None, _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type,
+                    known_input_path,
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' ({assertion.type.value}) "
+                    f"requires a string '{field_name}' parameter."
+                ),
+            )
+        try:
+            safe_path = validate_relative_path(raw_val)
+        except PathValidationError as exc:
+            return None, _make_blocked_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_blocked_expected_payload(assertion),
+                reason_code="UNSAFE_PATH",
+                detail=exc.reason,
+                message=(
+                    f"Blocked assertion '{clean_assertion_id}' ({assertion.type.value}): "
+                    f"{field_name} path rejected ({exc.reason})."
+                ),
+                extra_observed={"role": field_name} if include_role_in_blocked else None,
+            )
+        return safe_path.normalized_posix, None
+
+    def _validate_json_path_param(
+        self,
+        *,
+        assertion: PlannedAssertion,
+        clean_run_id: str,
+        clean_assertion_id: str,
+        field_name: str,
+        rel_input: str,
+        baseline_path: str | None = None,
+    ) -> tuple[ParsedJsonPath | None, AssertionResult | None]:
+        raw_json_path = assertion.params.get(field_name)
+        if field_name not in assertion.params or not isinstance(raw_json_path, str):
+            return None, _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type, rel_input, baseline_path=baseline_path
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' ({assertion.type.value}) "
+                    f"requires a string '{field_name}' parameter."
+                ),
+            )
+        try:
+            return parse_json_path(raw_json_path), None
+        except JsonPathError as exc:
+            return None, _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type, rel_input, baseline_path=baseline_path
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' has invalid '{field_name}': "
+                    f"{exc.reason}"
+                ),
+            )
+
+    def _load_confined_role_files(
+        self,
+        *,
+        assertion: PlannedAssertion,
+        clean_run_id: str,
+        clean_assertion_id: str,
+        staging_root: Path | str,
+        expected: dict[str, Any],
+        targets: Sequence[tuple[str, str]],
+        include_role_in_observed: bool = True,
+    ) -> tuple[dict[str, JsonFileLoadResult], AssertionResult | None]:
+        loaded_by_role: dict[str, JsonFileLoadResult] = {}
+        first_blocked: tuple[str, str, str, str, dict[str, Any] | None] | None = None
+        first_error: tuple[str, str, str, str] | None = None
+
+        for role, target_rel in targets:
+            try:
+                loaded_by_role[role] = load_confined_json_file(
+                    staging_root,
+                    target_rel,
+                    max_bytes=self._max_json_bytes,
+                    chunk_size=self._read_chunk_size,
+                )
+            except BlockedPathError as exc:
+                if first_blocked is None:
+                    first_blocked = (role, target_rel, exc.reason_code, exc.reason, None)
+            except JsonSizeLimitError as exc:
+                if first_blocked is None:
+                    first_blocked = (
+                        role,
+                        target_rel,
+                        exc.reason_code,
+                        exc.reason,
+                        {"max_bytes": exc.max_bytes, "observed_bytes": exc.observed_bytes},
+                    )
+            except (StagingEvaluationError, JsonInputError) as exc:
+                if first_error is None:
+                    first_error = (role, target_rel, exc.error_type, exc.reason)
+
+        if first_blocked is not None:
+            role, target_rel, reason_code, detail, size_extra = first_blocked
+            reason_text = detail if detail.endswith(".") else f"{detail}."
+            extra_obs: dict[str, Any] = {}
+            if include_role_in_observed:
+                extra_obs["role"] = role
+                extra_obs["target"] = target_rel
+            if size_extra:
+                extra_obs.update(size_extra)
+            role_prefix = f"{role} " if include_role_in_observed else ""
+            return {}, _make_blocked_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=expected,
+                reason_code=reason_code,
+                detail=detail,
+                message=(
+                    f"Blocked assertion '{clean_assertion_id}' for {role_prefix}'{target_rel}': "
+                    f"{reason_text}"
+                ),
+                extra_observed=extra_obs or None,
+            )
+
+        if first_error is not None:
+            role, target_rel, error_type, reason = first_error
+            reason_text = reason if reason.endswith(".") else f"{reason}."
+            role_prefix = f"{role} " if include_role_in_observed else ""
+            return {}, _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=expected,
+                error_type=error_type,
+                message=(
+                    f"Error evaluating assertion '{clean_assertion_id}' for "
+                    f"{role_prefix}'{target_rel}': {reason_text}"
+                ),
+                extra_observed=(
+                    {"role": role, "target": target_rel} if include_role_in_observed else None
+                ),
+            )
+
+        return loaded_by_role, None
+
+    def _evaluate_record_set_preserved(
+        self,
+        *,
+        assertion: PlannedAssertion,
+        clean_run_id: str,
+        clean_assertion_id: str,
+        staging_root: Path | str,
+    ) -> AssertionResult:
+        rel_input, input_err = self._validate_confined_param_path(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            field_name="input",
+        )
+        if input_err is not None:
+            return input_err
+        assert rel_input is not None
+
+        rel_baseline, baseline_err = self._validate_confined_param_path(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            field_name="baseline",
+            known_input_path=rel_input,
+        )
+        if baseline_err is not None:
+            return baseline_err
+        assert rel_baseline is not None
+
+        if rel_input == rel_baseline or (
+            os.name == "nt" and rel_input.casefold() == rel_baseline.casefold()
+        ):
+            return _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type,
+                    rel_input,
+                    baseline_path=rel_baseline,
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' requires distinct 'baseline' and "
+                    f"'input' paths ('{rel_baseline}' vs '{rel_input}')."
+                ),
+            )
+
+        parsed_path, path_err = self._validate_json_path_param(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            field_name="record_collection_path",
+            rel_input=rel_input,
+            baseline_path=rel_baseline,
+        )
+        if path_err is not None:
+            return path_err
+        assert parsed_path is not None
+
+        if "identity_key" not in assertion.params:
+            return _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type,
+                    rel_input,
+                    parsed_path.raw,
+                    baseline_path=rel_baseline,
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' ({assertion.type.value}) "
+                    "requires 'identity_key' parameter."
+                ),
+            )
+        try:
+            identity_key = validate_non_empty_text(
+                assertion.params["identity_key"],
+                field="identity_key",
+                max_length=MAX_IDENTITY_KEY_LENGTH,
+            )
+        except DomainValidationError as exc:
+            return _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type,
+                    rel_input,
+                    parsed_path.raw,
+                    baseline_path=rel_baseline,
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' has invalid 'identity_key': "
+                    f"{exc.reason}."
+                ),
+            )
+
+        try:
+            preserve_fields = _validate_preserve_fields_param(assertion.params)
+        except DomainValidationError as exc:
+            return _make_error_result(
+                run_id=clean_run_id,
+                assertion=assertion,
+                expected=_error_expected_placeholder(
+                    assertion.type,
+                    rel_input,
+                    parsed_path.raw,
+                    baseline_path=rel_baseline,
+                    identity_key=identity_key,
+                ),
+                error_type="InvalidParameter",
+                message=(
+                    f"Assertion '{clean_assertion_id}' has invalid 'preserve_fields': "
+                    f"{exc.reason}."
+                ),
+            )
+
+        expected: dict[str, Any] = {
+            "input": rel_input,
+            "baseline": rel_baseline,
+            "record_collection_path": parsed_path.raw,
+            "identity_key": identity_key,
+            "preserve_fields": list(preserve_fields),
+        }
+
+        loaded_by_role, load_err = self._load_confined_role_files(
+            assertion=assertion,
+            clean_run_id=clean_run_id,
+            clean_assertion_id=clean_assertion_id,
+            staging_root=staging_root,
+            expected=expected,
+            targets=(("baseline", rel_baseline), ("input", rel_input)),
+        )
+        if load_err is not None:
+            return load_err
+
+        return self._build_record_set_outcome_result(
+            run_id=clean_run_id,
+            assertion=assertion,
+            expected=expected,
+            parsed_path=parsed_path,
+            identity_key=identity_key,
+            preserve_fields=preserve_fields,
+            baseline_loaded=loaded_by_role["baseline"],
+            input_loaded=loaded_by_role["input"],
+        )
+
+    def _build_record_set_outcome_result(
+        self,
+        *,
+        run_id: str,
+        assertion: PlannedAssertion,
+        expected: dict[str, Any],
+        parsed_path: ParsedJsonPath,
+        identity_key: str,
+        preserve_fields: tuple[str, ...],
+        baseline_loaded: JsonFileLoadResult,
+        input_loaded: JsonFileLoadResult,
+    ) -> AssertionResult:
+        rel_baseline = baseline_loaded.relative_path
+        rel_input = input_loaded.relative_path
+        collection_path = parsed_path.raw
+
+        if (
+            baseline_loaded.kind is not FileObjectKind.REGULAR_FILE
+            or input_loaded.kind is not FileObjectKind.REGULAR_FILE
+        ):
+            parts: list[str] = []
+            if baseline_loaded.kind is not FileObjectKind.REGULAR_FILE:
+                parts.append(_describe_non_regular_or_missing("baseline", baseline_loaded))
+            if input_loaded.kind is not FileObjectKind.REGULAR_FILE:
+                parts.append(_describe_non_regular_or_missing("input", input_loaded))
+            return make_assertion_result(
+                run_id=run_id,
+                assertion=assertion,
+                status=AssertionStatus.FAIL,
+                expected=expected,
+                observed={
+                    "input": rel_input,
+                    "baseline": rel_baseline,
+                    "record_collection_path": collection_path,
+                    "baseline_file": {
+                        "exists": baseline_loaded.kind is not FileObjectKind.MISSING,
+                        "object_type": _file_kind_label(baseline_loaded),
+                    },
+                    "input_file": {
+                        "exists": input_loaded.kind is not FileObjectKind.MISSING,
+                        "object_type": _file_kind_label(input_loaded),
+                    },
+                },
+                message=f"Record set preservation failed: {'; '.join(parts)}.",
+            )
+
+        baseline_matches = evaluate_json_path(baseline_loaded.document, parsed_path)
+        input_matches = evaluate_json_path(input_loaded.document, parsed_path)
+
+        if len(baseline_matches) > 1 or len(input_matches) > 1:
+            return _make_error_result(
+                run_id=run_id,
+                assertion=assertion,
+                expected=expected,
+                error_type="AmbiguousRecordCollection",
+                message=(
+                    f"Record collection path '{collection_path}' is ambiguous: resolved "
+                    f"{len(baseline_matches)} match{'es' if len(baseline_matches) != 1 else ''} "
+                    f"in baseline '{rel_baseline}' and "
+                    f"{len(input_matches)} match{'es' if len(input_matches) != 1 else ''} "
+                    f"in input '{rel_input}'; expected exactly one array."
+                ),
+                extra_observed={
+                    "baseline": rel_baseline,
+                    "input": rel_input,
+                    "record_collection_path": collection_path,
+                    "baseline_match_count": len(baseline_matches),
+                    "input_match_count": len(input_matches),
+                },
+            )
+
+        b_issue = _describe_collection_resolution_issue("baseline", rel_baseline, baseline_matches)
+        i_issue = _describe_collection_resolution_issue("input", rel_input, input_matches)
+        if b_issue is not None or i_issue is not None:
+            issue_parts = [part for part in (b_issue, i_issue) if part is not None]
+            return make_assertion_result(
+                run_id=run_id,
+                assertion=assertion,
+                status=AssertionStatus.FAIL,
+                expected=expected,
+                observed={
+                    "input": rel_input,
+                    "baseline": rel_baseline,
+                    "record_collection_path": collection_path,
+                    "baseline_match_count": len(baseline_matches),
+                    "input_match_count": len(input_matches),
+                    "baseline_collection_type": (
+                        json_type_label(baseline_matches[0].value)
+                        if len(baseline_matches) == 1
+                        else None
+                    ),
+                    "input_collection_type": (
+                        json_type_label(input_matches[0].value)
+                        if len(input_matches) == 1
+                        else None
+                    ),
+                },
+                message=(
+                    f"Record collection path '{collection_path}' failed: "
+                    f"{'; '.join(issue_parts)}."
+                ),
+            )
+
+        baseline_records: Sequence[Any] = baseline_matches[0].value
+        input_records: Sequence[Any] = input_matches[0].value
+        baseline_analysis = _analyze_record_collection(
+            baseline_records,
+            side="baseline",
+            identity_key=identity_key,
+        )
+        input_analysis = _analyze_record_collection(
+            input_records,
+            side="input",
+            identity_key=identity_key,
+        )
+
+        baseline_keys = set(baseline_analysis.records_by_key.keys())
+        input_keys = set(input_analysis.records_by_key.keys())
+        missing_keys = sorted(baseline_keys - input_keys, key=lambda key: key.sort_key())
+        added_keys = sorted(input_keys - baseline_keys, key=lambda key: key.sort_key())
+        common_unique_keys = sorted(
+            set(baseline_analysis.unique_records.keys())
+            & set(input_analysis.unique_records.keys()),
+            key=lambda key: key.sort_key(),
+        )
+
+        (
+            missing_field_count,
+            changed_field_count,
+            missing_field_examples,
+            changed_field_examples,
+        ) = _compare_preserved_fields(
+            common_unique_keys,
+            baseline_analysis.unique_records,
+            input_analysis.unique_records,
+            preserve_fields,
+        )
+
+        missing_id_examples = [
+            {
+                "identity_type": key.kind,
+                "identity_preview": format_bounded_json_preview(key.value),
+                "baseline_indices": [
+                    idx
+                    for idx, _ in baseline_analysis.records_by_key[key][:MAX_PREVIEW_ITEMS]
+                ],
+            }
+            for key in missing_keys[:MAX_RECORD_DIAGNOSTIC_EXAMPLES]
+        ]
+        added_id_examples = [
+            {
+                "identity_type": key.kind,
+                "identity_preview": format_bounded_json_preview(key.value),
+                "input_indices": [
+                    idx
+                    for idx, _ in input_analysis.records_by_key[key][:MAX_PREVIEW_ITEMS]
+                ],
+            }
+            for key in added_keys[:MAX_RECORD_DIAGNOSTIC_EXAMPLES]
+        ]
+
+        duplicate_entries_all: list[dict[str, Any]] = []
+        for side, analysis in (("baseline", baseline_analysis), ("input", input_analysis)):
+            for key in analysis.duplicate_keys:
+                entries = analysis.records_by_key[key]
+                duplicate_entries_all.append(
+                    {
+                        "side": side,
+                        "identity_type": key.kind,
+                        "identity_preview": format_bounded_json_preview(key.value),
+                        "occurrences": len(entries),
+                        "indices": [idx for idx, _ in entries[:MAX_PREVIEW_ITEMS]],
+                        "indices_truncated": len(entries) > MAX_PREVIEW_ITEMS,
+                    }
+                )
+        total_duplicate_count = len(duplicate_entries_all)
+
+        non_object_all = baseline_analysis.non_object_records + input_analysis.non_object_records
+        invalid_id_all = baseline_analysis.invalid_identities + input_analysis.invalid_identities
+
+        observed: dict[str, Any] = {
+            "input": rel_input,
+            "baseline": rel_baseline,
+            "record_collection_path": collection_path,
+            "identity_key": identity_key,
+            "baseline_record_count": baseline_analysis.record_count,
+            "input_record_count": input_analysis.record_count,
+            "baseline_unique_identity_count": len(baseline_analysis.unique_records),
+            "input_unique_identity_count": len(input_analysis.unique_records),
+            "unique_identity_count": len(common_unique_keys),
+            "missing_identity_count": len(missing_keys),
+            "added_identity_count": len(added_keys),
+            "baseline_duplicate_identity_count": len(baseline_analysis.duplicate_keys),
+            "input_duplicate_identity_count": len(input_analysis.duplicate_keys),
+            "duplicate_identity_count": total_duplicate_count,
+            "non_object_record_count": len(non_object_all),
+            "invalid_identity_count": len(invalid_id_all),
+            "missing_preserved_field_count": missing_field_count,
+            "preserved_field_mismatch_count": changed_field_count,
+            "missing_ids": missing_id_examples,
+            "missing_ids_truncated": len(missing_keys) > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "added_ids": added_id_examples,
+            "added_ids_truncated": len(added_keys) > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "duplicate_ids": duplicate_entries_all[:MAX_RECORD_DIAGNOSTIC_EXAMPLES],
+            "duplicate_ids_truncated": total_duplicate_count > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "non_object_records": list(non_object_all[:MAX_RECORD_DIAGNOSTIC_EXAMPLES]),
+            "non_object_records_truncated": len(non_object_all) > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "invalid_identities": list(invalid_id_all[:MAX_RECORD_DIAGNOSTIC_EXAMPLES]),
+            "invalid_identities_truncated": len(invalid_id_all) > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "missing_fields": missing_field_examples,
+            "missing_fields_truncated": missing_field_count > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+            "changed_fields": changed_field_examples,
+            "changed_fields_truncated": changed_field_count > MAX_RECORD_DIAGNOSTIC_EXAMPLES,
+        }
+
+        passed = (
+            not missing_keys
+            and not added_keys
+            and total_duplicate_count == 0
+            and not non_object_all
+            and not invalid_id_all
+            and missing_field_count == 0
+            and changed_field_count == 0
+        )
+
+        if passed:
+            unique_count = len(common_unique_keys)
+            if unique_count == 0:
+                msg = (
+                    f"Record set preserved at '{collection_path}' between "
+                    f"'{rel_baseline}' and '{rel_input}' (0 records)."
+                )
+            else:
+                msg = (
+                    f"Record set preserved at '{collection_path}' between "
+                    f"'{rel_baseline}' and '{rel_input}' ({unique_count} "
+                    f"record{'s' if unique_count != 1 else ''}, "
+                    f"{len(preserve_fields)} preserved "
+                    f"field{'s' if len(preserve_fields) != 1 else ''})."
+                )
+            return make_assertion_result(
+                run_id=run_id,
+                assertion=assertion,
+                status=AssertionStatus.PASS,
+                expected=expected,
+                observed=observed,
+                message=msg,
+            )
+
+        summary_parts: list[str] = []
+        if missing_keys:
+            summary_parts.append(f"{len(missing_keys)} missing")
+        if added_keys:
+            summary_parts.append(f"{len(added_keys)} added")
+        if total_duplicate_count:
+            summary_parts.append(f"{total_duplicate_count} duplicate")
+        if non_object_all:
+            summary_parts.append(f"{len(non_object_all)} non-object")
+        if invalid_id_all:
+            summary_parts.append(f"{len(invalid_id_all)} invalid-id")
+        if missing_field_count:
+            summary_parts.append(
+                f"{missing_field_count} missing preserved "
+                f"field{'s' if missing_field_count != 1 else ''}"
+            )
+        if changed_field_count:
+            summary_parts.append(
+                f"{changed_field_count} changed preserved "
+                f"field{'s' if changed_field_count != 1 else ''}"
+            )
+
+        msg = (
+            f"Record set preservation failed at '{collection_path}' between "
+            f"'{rel_baseline}' ({baseline_analysis.record_count} records) and "
+            f"'{rel_input}' ({input_analysis.record_count} records): "
+            f"{', '.join(summary_parts)}."
+        )
+        return make_assertion_result(
+            run_id=run_id,
+            assertion=assertion,
+            status=AssertionStatus.FAIL,
+            expected=expected,
+            observed=observed,
             message=msg,
         )
 

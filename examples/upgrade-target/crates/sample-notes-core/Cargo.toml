@@ -1,0 +1,9 @@
+[package]
+name = "sample-notes-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Deterministic domain models, fixtures, migrations, and verifier for the UpgradeProof M0 sample target"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sample Notes</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div>
+          <h1 id="app-name">Sample Notes</h1>
+          <p class="subtitle">
+            App ID: <code id="app-id">com.upgradeproof.samplenotes</code>
+          </p>
+        </div>
+        <div class="badges">
+          <span class="badge" id="version-badge">v--</span>
+          <span class="badge badge-secondary" id="schema-badge">Schema v--</span>
+        </div>
+      </header>
+      <section class="panel" aria-live="polite">
+        <h2>Shell Status</h2>
+        <p id="status-message">Initializing Sample Notes shell...</p>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

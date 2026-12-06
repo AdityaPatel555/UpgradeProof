@@ -1,0 +1,23 @@
+[package]
+name = "sample-notes"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "UpgradeProof M0 Tauri 2 sample target application"
+
+[lib]
+name = "sample_notes_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sample-notes-core = { path = "../crates/sample-notes-core" }
+
+[features]
+default = []
+mode-v1 = []

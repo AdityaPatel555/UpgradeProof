@@ -2520,6 +2520,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sample-notes-cli"
+version = "0.1.0"
+dependencies = [
+ "sample-notes-core",
+ "serde_json",
+]
+
+[[package]]
 name = "sample-notes-core"
 version = "0.1.0"
 dependencies = [

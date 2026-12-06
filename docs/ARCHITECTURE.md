@@ -51,7 +51,7 @@ Project / release screens, contract feedback, preflight, run timeline, result / 
 ### Host preflight boundary
 - `upgradeproof.preflight` (`UP-022`) aggregates explicit `AVAILABLE` / `UNAVAILABLE` / `UNKNOWN` capability records deterministically: required `UNAVAILABLE` or `UNKNOWN` checks yield `BLOCKED` (`can_execute=False`), optional `UNAVAILABLE` or `UNKNOWN` checks yield `DEGRADED` (`can_execute=True`), and all-`AVAILABLE` non-empty sets yield `READY` (`can_execute=True`).
 - `UNKNOWN` is never treated as `AVAILABLE`, and callers cannot override derived readiness status.
-- Modeling/aggregation is strictly separated from actual OS/feature detection (`UP-023`); preflight checks are read-only and never modify Windows features, virtualization settings, or host configuration.
+- Pure readiness modeling/aggregation is decoupled from `UP-023` host detection (`upgradeproof.preflight.windows`: `WindowsPreflightDetector` / `inspect_windows_preflight()`), which inspects Windows version/build (enforcing UpgradeProof's Windows 11 policy while distinguishing Windows 10 1903+ Sandbox platform documentation), normalized edition, WOW64-independent native architecture (`AMD64` / Windows 11 `22H2+` `ARM64`), `Containers-DisposableClientVM`, virtualization extensions/firmware/hypervisor/VM ambiguity, and memory/CPU/storage thresholds via strictly read-only, bounded, sanitized probes without executing on import, creating staging directories, enabling features, requesting elevation, or starting Windows Sandbox.
 
 ### Guest runner
 - Verify staged manifest and file hashes.

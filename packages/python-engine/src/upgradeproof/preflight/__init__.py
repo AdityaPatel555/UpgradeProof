@@ -1,4 +1,4 @@
-"""Host preflight readiness domain models and deterministic aggregation (UP-022)."""
+"""Host preflight readiness domain models, deterministic aggregation, and Windows host detection (UP-022 / UP-023)."""
 
 from upgradeproof.preflight.errors import PreflightValidationError
 from upgradeproof.preflight.models import (
@@ -19,6 +19,14 @@ from upgradeproof.preflight.models import (
     evaluate_preflight,
     evaluate_preflight_status,
 )
+from upgradeproof.preflight.windows import (
+    SystemWindowsHostProbe,
+    WindowsHostProbe,
+    WindowsHostSnapshot,
+    WindowsPreflightDetector,
+    evaluate_windows_host_snapshot,
+    inspect_windows_preflight,
+)
 
 __all__ = [
     "CapabilityRecord",
@@ -36,6 +44,12 @@ __all__ = [
     "PreflightResult",
     "PreflightStatus",
     "PreflightValidationError",
+    "SystemWindowsHostProbe",
+    "WindowsHostProbe",
+    "WindowsHostSnapshot",
+    "WindowsPreflightDetector",
     "evaluate_preflight",
     "evaluate_preflight_status",
+    "evaluate_windows_host_snapshot",
+    "inspect_windows_preflight",
 ]

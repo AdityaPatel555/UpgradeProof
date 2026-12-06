@@ -25,13 +25,25 @@ from upgradeproof.planning.planner import (
     compute_plan_sha256,
 )
 
+from upgradeproof.planning.run_state import (
+    LEGAL_TRANSITIONS,
+    CancellationResult,
+    IllegalStateTransitionError,
+    RunStateMachine,
+    TransitionRecord,
+    allowed_transitions,
+)
+
 __all__ = [
+    "CancellationResult",
     "CleanupPolicy",
     "DEFAULT_MAX_ARTIFACT_COUNT",
     "DEFAULT_MAX_ARTIFACT_TOTAL_BYTES",
     "DEFAULT_MAX_STDERR_BYTES",
     "DEFAULT_MAX_STDOUT_BYTES",
     "ExecutionPlan",
+    "IllegalStateTransitionError",
+    "LEGAL_TRANSITIONS",
     "OUTPUT_MANIFEST_SCHEMA_VERSION",
     "OutputManifestSchema",
     "PLAN_SCHEMA_VERSION",
@@ -46,7 +58,10 @@ __all__ = [
     "PlanningIssue",
     "PlanningPrerequisites",
     "ResourcePolicy",
+    "RunStateMachine",
     "TimeoutPolicy",
+    "TransitionRecord",
+    "allowed_transitions",
     "build_execution_plan",
     "compute_plan_sha256",
 ]

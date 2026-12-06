@@ -74,12 +74,16 @@ stateDiagram-v2
   VERIFYING --> COLLECTING_EVIDENCE
   COLLECTING_EVIDENCE --> PASSED
   COLLECTING_EVIDENCE --> FAILED
+  COLLECTING_EVIDENCE --> SIMULATED: simulated mode only
+  STAGING --> INFRASTRUCTURE_ERROR
+  STARTING_SANDBOX --> INFRASTRUCTURE_ERROR
   GUEST_BOOTSTRAP --> INFRASTRUCTURE_ERROR
   INSTALLING_BASELINE --> INFRASTRUCTURE_ERROR
   SEEDING_FIXTURES --> INFRASTRUCTURE_ERROR
   CAPTURING_BASELINE --> INFRASTRUCTURE_ERROR
   UPGRADING --> INFRASTRUCTURE_ERROR
   VERIFYING --> INFRASTRUCTURE_ERROR
+  COLLECTING_EVIDENCE --> INFRASTRUCTURE_ERROR
   CREATED --> CANCELLED
   VALIDATING --> CANCELLED
   STAGING --> CANCELLED
@@ -93,7 +97,7 @@ stateDiagram-v2
   COLLECTING_EVIDENCE --> CANCELLED
 ```
 
-Terminal states: `PASSED`, `FAILED`, `BLOCKED`, `INFRASTRUCTURE_ERROR`, `CANCELLED`, `TIMED_OUT`, `SIMULATED`. PASS requires every mandatory phase to complete and every required assertion to pass.
+Terminal states: `PASSED`, `FAILED`, `BLOCKED`, `INFRASTRUCTURE_ERROR`, `CANCELLED`, `TIMED_OUT`, `SIMULATED`. PASS requires every mandatory phase to complete and every required assertion to pass. When optional contract steps (`seed_fixtures` / `capture_baseline`) are omitted, `INSTALLING_BASELINE` advances directly to `CAPTURING_BASELINE` or `UPGRADING`. Active states from `STAGING` onward may transition to `TIMED_OUT`, and any interrupted active state recovers to `INFRASTRUCTURE_ERROR`. Simulated execution mode cannot reach `PASSED`, and real Sandbox execution cannot reach `SIMULATED`. Terminal runs are immutable and cannot be resumed.
 
 ## 6. Process topology
 - Tauri / Rust desktop process.

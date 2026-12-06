@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "sample-notes-m0",
+    "name": "Sample Notes",
+    "application_id": "com.upgradeproof.samplenotes"
+  },
+  "platform": {
+    "os": "windows",
+    "architecture": "x64"
+  },
+  "upgrade": {
+    "from": {
+      "version": "1.0.0",
+      "artifact": "artifacts/sample-notes-1.0.0-setup.exe",
+      "adapter": "tauri-nsis",
+      "sha256": "5a9cda563304131695cadd29ae14ac8e4579ec80da9ac84cefa07bd54a08d550"
+    },
+    "to": {
+      "version": "2.0.0",
+      "artifact": "artifacts/sample-notes-2.0.0-setup.exe",
+      "adapter": "tauri-nsis",
+      "sha256": "8de97d6682883ef3b6318878f83be966dfa45d48bc0b22c1a8f89ba6fc6eaefb"
+    }
+  },
+  "guest": {
+    "network": "disabled",
+    "timeout_seconds": 1800,
+    "memory_mb": 4096
+  },
+  "fixtures": {
+    "seed": 42,
+    "preset": "normal",
+    "state_path": "state/before.json"
+  },
+  "steps": {
+    "install_previous": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/install-previous.ps1"],
+      "timeout_seconds": 300,
+      "expected_exit_codes": [0],
+      "capture_output": true
+    },
+    "seed_fixtures": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/seed-fixtures.ps1"],
+      "timeout_seconds": 180,
+      "expected_exit_codes": [0]
+    },
+    "capture_baseline": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/capture-state.ps1", "-Phase", "before"],
+      "timeout_seconds": 120,
+      "expected_exit_codes": [0]
+    },
+    "upgrade": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/install-target.ps1"],
+      "timeout_seconds": 600,
+      "expected_exit_codes": [0, 3010]
+    },
+    "verify": {
+      "executable": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "scripts/verify-state.ps1"],
+      "timeout_seconds": 180,
+      "expected_exit_codes": [0]
+    }
+  },
+  "assertions": [
+    {
+      "id": "schema-version-updated",
+      "type": "json_path_equals",
+      "required": true,
+      "input": "state/after.json",
+      "json_path": "$.schema_version",
+      "expected": 2
+    },
+    {
+      "id": "backup-created",
+      "type": "file_exists",
+      "required": true,
+      "path": "state/state.v1.backup.json"
+    },
+    {
+      "id": "records-preserved",
+      "type": "json_record_set_preserved",
+      "required": true,
+      "input": "state/after.json",
+      "baseline": "state/before.json",
+      "record_collection_path": "$.records",
+      "identity_key": "id",
+      "preserve_fields": ["folder_id", "title", "body", "tags", "archived", "due_date", "created_at"]
+    },
+    {
+      "id": "word-count-transformed",
+      "type": "json_field_transformed",
+      "required": true,
+      "input": "state/after.json",
+      "baseline": "state/before.json",
+      "record_collection_path": "$.records",
+      "identity_key": "id",
+      "source_field": "body",
+      "target_field": "word_count",
+      "transform": "word_count"
+    }
+  ]
+}

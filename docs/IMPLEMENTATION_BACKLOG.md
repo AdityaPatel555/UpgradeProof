@@ -3,15 +3,15 @@
 IDs are stable; Antigravity should create GitHub issues and update status. Initial status: READY except where environment prerequisites block execution.
 
 ## M0 — Sample target proof
-- **UP-001 Repository bootstrap:** public repo, `main`, README, license proposal, `.gitignore`, CONTRIBUTING / SECURITY. Acceptance: public standalone repo, no secrets.
-- **UP-002 Sample target v1 shell:** minimal Tauri app, stable ID, visible 1.0.0 version.
-- **UP-003 v1 persisted state:** synthetic records / preferences under app data; stable IDs.
-- **UP-004 Fixture generator:** fixed-seed records with relationships / optional fields.
-- **UP-005 Sample target v2 shell:** 2.0.0 with new format.
-- **UP-006 v2 migration:** preserve identity and fields; tests normal / edge fixtures.
-- **UP-007 Broken migration fixture:** test-only dropped / corrupted record; verifier detects.
-- **UP-008 NSIS packaging proof:** build v1 / v2; record artifact hashes and installer commands.
-- **UP-009 Manual upgrade proof:** execute on disposable test machine / Sandbox; document before / after and broken case.
+- **UP-001 Repository bootstrap (`DONE`, `#1`):** public repo, `main`, README, license proposal, `.gitignore`, CONTRIBUTING / SECURITY. Acceptance: public standalone repo, no secrets.
+- **UP-002 Sample target v1 shell (`DONE`, `#2`):** minimal Tauri app, stable ID, visible 1.0.0 version.
+- **UP-003 v1 persisted state (`DONE`, `#3`):** synthetic records / preferences under app data; stable IDs.
+- **UP-004 Fixture generator (`DONE`, `#4`):** fixed-seed records with relationships / optional fields.
+- **UP-005 Sample target v2 shell (`DONE`, `#5`):** 2.0.0 with new format.
+- **UP-006 v2 migration (`DONE`, `#6`):** preserve identity and fields; tests normal / edge fixtures.
+- **UP-007 Broken migration fixture (`DONE`, `#7`):** test-only dropped / corrupted record; verifier detects.
+- **UP-008 NSIS packaging proof (`DONE`, `#8`):** build v1 / v2; record artifact hashes and installer commands.
+- **UP-009 Manual upgrade proof (`BLOCKED`, `#9`):** execute on disposable test machine / Sandbox; document before / after and broken case (blocked on current host: Windows Sandbox unavailable).
 
 ## M1 — Contract and engine
 - **UP-010 Contract JSON Schema v1:** valid and invalid fixtures.

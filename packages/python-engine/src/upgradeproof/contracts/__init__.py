@@ -1,0 +1,70 @@
+"""Contract domain models, validation, and loading APIs."""
+
+from upgradeproof.contracts.errors import ContractIssue, ContractValidationError
+from upgradeproof.contracts.loader import (
+    MAX_CONTRACT_BYTES,
+    compute_canonical_contract_sha256,
+    load_contract_bytes,
+    load_contract_file,
+    load_contract_json,
+)
+from upgradeproof.contracts.models import (
+    AssertionSpec,
+    AssertionType,
+    ContractV1,
+    FixturePreset,
+    FixturesSpec,
+    GuestNetworkPolicy,
+    GuestPolicy,
+    InstallerAdapter,
+    LoadedContract,
+    PlatformArchitecture,
+    PlatformOS,
+    PlatformSpec,
+    ProjectSpec,
+    ReleaseSpec,
+    StepCommand,
+    StepName,
+    StepsSpec,
+    TransformKind,
+    UpgradeSpec,
+)
+from upgradeproof.contracts.schema_loader import (
+    SUPPORTED_CONTRACT_SCHEMA_VERSION,
+    default_contract_v1_schema_path,
+    load_contract_v1_schema,
+)
+from upgradeproof.contracts.validator import validate_contract_dict
+
+__all__ = [
+    "AssertionSpec",
+    "AssertionType",
+    "ContractIssue",
+    "ContractV1",
+    "ContractValidationError",
+    "FixturePreset",
+    "FixturesSpec",
+    "GuestNetworkPolicy",
+    "GuestPolicy",
+    "InstallerAdapter",
+    "LoadedContract",
+    "MAX_CONTRACT_BYTES",
+    "PlatformArchitecture",
+    "PlatformOS",
+    "PlatformSpec",
+    "ProjectSpec",
+    "ReleaseSpec",
+    "SUPPORTED_CONTRACT_SCHEMA_VERSION",
+    "StepCommand",
+    "StepName",
+    "StepsSpec",
+    "TransformKind",
+    "UpgradeSpec",
+    "compute_canonical_contract_sha256",
+    "default_contract_v1_schema_path",
+    "load_contract_bytes",
+    "load_contract_file",
+    "load_contract_json",
+    "load_contract_v1_schema",
+    "validate_contract_dict",
+]

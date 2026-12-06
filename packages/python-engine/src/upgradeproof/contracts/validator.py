@@ -14,6 +14,7 @@ from upgradeproof.contracts.schema_loader import (
     SUPPORTED_CONTRACT_SCHEMA_VERSION,
     load_contract_v1_schema,
 )
+from upgradeproof.security.paths import PathValidationError, validate_relative_path
 
 
 def _format_json_path(parts: Iterable[str | int]) -> str:
@@ -82,31 +83,50 @@ def _branch_matches_type(sub_error: ValidationError, assertion_type: str) -> boo
     return False
 
 
+def _check_safe_path(
+    issues: list[ContractIssue], json_path: str, raw_path: str | None
+) -> None:
+    if raw_path is None:
+        return
+    try:
+        validate_relative_path(raw_path)
+    except PathValidationError as exc:
+        issues.append(ContractIssue(path=json_path, reason=exc.reason))
+
+
 def _validate_semantic_rules(contract: ContractV1) -> list[ContractIssue]:
     issues: list[ContractIssue] = []
+
+    _check_safe_path(issues, "$.upgrade.from.artifact", contract.upgrade.from_release.artifact)
+    _check_safe_path(issues, "$.upgrade.to.artifact", contract.upgrade.to_release.artifact)
+    if contract.fixtures is not None:
+        _check_safe_path(issues, "$.fixtures.state_path", contract.fixtures.state_path)
+        for f_idx, seed_file in enumerate(contract.fixtures.seed_files):
+            _check_safe_path(issues, f"$.fixtures.seed_files[{f_idx}]", seed_file)
 
     seen_assertion_ids: dict[str, int] = {}
     declared_steps = contract.steps.declared_step_names()
 
-    step_timeouts = [
-        ("install_previous", contract.steps.install_previous.timeout_seconds),
-        ("upgrade", contract.steps.upgrade.timeout_seconds),
-        ("verify", contract.steps.verify.timeout_seconds),
+    step_entries = [
+        ("install_previous", contract.steps.install_previous),
+        ("upgrade", contract.steps.upgrade),
+        ("verify", contract.steps.verify),
     ]
     if contract.steps.seed_fixtures is not None:
-        step_timeouts.append(("seed_fixtures", contract.steps.seed_fixtures.timeout_seconds))
+        step_entries.append(("seed_fixtures", contract.steps.seed_fixtures))
     if contract.steps.capture_baseline is not None:
-        step_timeouts.append(
-            ("capture_baseline", contract.steps.capture_baseline.timeout_seconds)
-        )
+        step_entries.append(("capture_baseline", contract.steps.capture_baseline))
 
-    for step_name, timeout_sec in step_timeouts:
-        if timeout_sec > contract.guest.timeout_seconds:
+    for step_name, step_cmd in step_entries:
+        _check_safe_path(issues, f"$.steps.{step_name}.working_dir", step_cmd.working_dir)
+        if "/" in step_cmd.executable or "\\" in step_cmd.executable:
+            _check_safe_path(issues, f"$.steps.{step_name}.executable", step_cmd.executable)
+        if step_cmd.timeout_seconds > contract.guest.timeout_seconds:
             issues.append(
                 ContractIssue(
                     path=f"$.steps.{step_name}.timeout_seconds",
                     reason=(
-                        f"step timeout ({timeout_sec}s) exceeds guest.timeout_seconds "
+                        f"step timeout ({step_cmd.timeout_seconds}s) exceeds guest.timeout_seconds "
                         f"({contract.guest.timeout_seconds}s)"
                     ),
                 )
@@ -114,6 +134,17 @@ def _validate_semantic_rules(contract: ContractV1) -> list[ContractIssue]:
 
     for idx, assertion in enumerate(contract.assertions):
         a_path = f"$.assertions[{idx}]"
+        for field_name in ("path", "input", "baseline"):
+            if field_name in assertion.params:
+                _check_safe_path(
+                    issues,
+                    f"{a_path}.{field_name}",
+                    str(assertion.params[field_name]),
+                )
+        if assertion.type is AssertionType.PROCESS_LAUNCHES:
+            exe = str(assertion.params["executable"])
+            if "/" in exe or "\\" in exe:
+                _check_safe_path(issues, f"{a_path}.executable", exe)
         if assertion.id in seen_assertion_ids:
             first_idx = seen_assertion_ids[assertion.id]
             issues.append(

@@ -1,0 +1,181 @@
+//! Tauri 2 shell and persisted state bridge for `Sample Notes`.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use sample_notes_core::state::StateV1;
+use sample_notes_core::store::{init_or_load_v1, save_state_v1_atomic, state_file_path};
+use sample_notes_core::AppIdentity;
+use serde::Serialize;
+use tauri::{Manager, State};
+
+struct AppRuntime {
+    state_dir: PathBuf,
+    app_version: String,
+    lock: Mutex<()>,
+}
+
+/// State payload exposed to the Sample Notes UI.
+#[derive(Debug, Clone, Serialize)]
+struct UiStateResponse {
+    identity: AppIdentity,
+    state_file: String,
+    state: StateV1,
+}
+
+#[derive(Debug)]
+struct LaunchArgs {
+    state_dir_override: Option<PathBuf>,
+    headless_init: bool,
+}
+
+fn parse_launch_args<I, S>(args: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let mut state_dir_override = None;
+    let mut headless_init = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
+            "--headless-init" => headless_init = true,
+            "--state-dir" => {
+                if let Some(val) = iter.next() {
+                    state_dir_override = Some(PathBuf::from(val.as_ref()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    LaunchArgs {
+        state_dir_override,
+        headless_init,
+    }
+}
+
+/// Returns the running release identity and state schema version to the UI.
+#[tauri::command]
+fn get_app_info(runtime: State<'_, AppRuntime>) -> AppIdentity {
+    let schema_version = if cfg!(feature = "mode-v1") || runtime.app_version.starts_with("1.") {
+        1
+    } else {
+        2
+    };
+    AppIdentity::new(runtime.app_version.clone(), schema_version)
+}
+
+/// Reads the current persisted `state.json` from the app data directory.
+#[tauri::command]
+fn get_state(runtime: State<'_, AppRuntime>) -> Result<UiStateResponse, String> {
+    let _guard = runtime
+        .lock
+        .lock()
+        .map_err(|_| "runtime state lock poisoned".to_string())?;
+    let state =
+        init_or_load_v1(&runtime.state_dir, &runtime.app_version).map_err(|err| err.to_string())?;
+    Ok(UiStateResponse {
+        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version),
+        state_file: state_file_path(&runtime.state_dir)
+            .to_string_lossy()
+            .into_owned(),
+        state,
+    })
+}
+
+/// Appends a synthetic note and persists it atomically to `state.json`.
+#[tauri::command]
+fn add_note(
+    runtime: State<'_, AppRuntime>,
+    title: String,
+    body: String,
+    folder_id: Option<String>,
+) -> Result<UiStateResponse, String> {
+    let trimmed_title = title.trim().to_string();
+    if trimmed_title.is_empty() {
+        return Err("note title must not be empty".to_string());
+    }
+
+    let _guard = runtime
+        .lock
+        .lock()
+        .map_err(|_| "runtime state lock poisoned".to_string())?;
+    let mut state =
+        init_or_load_v1(&runtime.state_dir, &runtime.app_version).map_err(|err| err.to_string())?;
+    state
+        .append_note(
+            trimmed_title,
+            body,
+            folder_id,
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+        .map_err(|err| err.to_string())?;
+    save_state_v1_atomic(&runtime.state_dir, &state).map_err(|err| err.to_string())?;
+
+    Ok(UiStateResponse {
+        identity: AppIdentity::new(runtime.app_version.clone(), state.schema_version),
+        state_file: state_file_path(&runtime.state_dir)
+            .to_string_lossy()
+            .into_owned(),
+        state,
+    })
+}
+
+/// Starts the Sample Notes Tauri application shell.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let launch_args = parse_launch_args(std::env::args());
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            let app_version = app.package_info().version.to_string();
+            let state_dir = match &launch_args.state_dir_override {
+                Some(path) => path.clone(),
+                None => app.path().app_data_dir()?,
+            };
+            let _initial = init_or_load_v1(&state_dir, &app_version)?;
+
+            if launch_args.headless_init {
+                app.handle().exit(0);
+                return Ok(());
+            }
+
+            app.manage(AppRuntime {
+                state_dir,
+                app_version,
+                lock: Mutex::new(()),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![get_app_info, get_state, add_note])
+        .run(tauri::generate_context!())
+        .expect("error while running Sample Notes Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launch_args_supports_headless_and_state_dir() {
+        let parsed = parse_launch_args([
+            "sample-notes.exe",
+            "--headless-init",
+            "--state-dir",
+            "C:\\temp\\run1",
+        ]);
+        assert!(parsed.headless_init);
+        assert_eq!(
+            parsed.state_dir_override,
+            Some(PathBuf::from("C:\\temp\\run1"))
+        );
+    }
+
+    #[test]
+    fn shell_constants_match_core_identity() {
+        let info = AppIdentity::new("1.0.0", 1);
+        assert_eq!(info.app_id, sample_notes_core::APP_ID);
+    }
+}

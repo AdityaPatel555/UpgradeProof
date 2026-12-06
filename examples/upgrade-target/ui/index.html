@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sample Notes</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div>
+          <h1 id="app-name">Sample Notes</h1>
+          <p class="subtitle">
+            App ID: <code id="app-id">com.upgradeproof.samplenotes</code>
+          </p>
+        </div>
+        <div class="badges">
+          <span class="badge" id="version-badge">v--</span>
+          <span class="badge badge-secondary" id="schema-badge">Schema v--</span>
+        </div>
+      </header>
+
+      <section class="panel" aria-live="polite">
+        <h2>Persisted State</h2>
+        <p id="status-message">Initializing Sample Notes...</p>
+        <p class="meta">
+          State file: <code id="state-file-path">(loading)</code>
+        </p>
+        <p class="meta" id="preferences-summary"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Add Synthetic Note</h2>
+        <form id="add-note-form" class="note-form">
+          <label for="note-folder">Folder</label>
+          <select id="note-folder"></select>
+
+          <label for="note-title">Title</label>
+          <input id="note-title" type="text" required placeholder="Synthetic note title" />
+
+          <label for="note-body">Body</label>
+          <textarea id="note-body" rows="3" placeholder="Synthetic note body"></textarea>
+
+          <button type="submit">Save Note</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Records (<span id="record-count">0</span>)</h2>
+        <ul id="records-list" class="records-list"></ul>
+      </section>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

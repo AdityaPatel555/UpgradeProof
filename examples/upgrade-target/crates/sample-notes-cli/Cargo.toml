@@ -1,0 +1,10 @@
+[package]
+name = "sample-notes-cli"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Deterministic fixture generator and state verifier CLI for the UpgradeProof M0 sample target"
+
+[dependencies]
+sample-notes-core = { path = "../sample-notes-core" }
+serde_json = "1"

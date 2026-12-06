@@ -1,0 +1,14 @@
+{
+  "name": "upgrade-target",
+  "version": "1.0.0",
+  "private": true,
+  "description": "UpgradeProof M0 synthetic sample application for v1-to-v2 NSIS upgrade verification",
+  "scripts": {
+    "tauri": "tauri",
+    "build:v1": "tauri build --config src-tauri/tauri.v1.conf.json --bundles nsis -- --features mode-v1",
+    "build:v2": "tauri build --config src-tauri/tauri.v2.conf.json --bundles nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

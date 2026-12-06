@@ -16,7 +16,7 @@ IDs are stable; Antigravity should create GitHub issues and update status. Initi
 ## M1 — Contract and engine
 - **UP-010 Contract JSON Schema v1 (`DONE`, `#12`):** valid and invalid fixtures.
 - **UP-011 Contract loader (`DONE`, `#13`):** actionable malformed JSON errors.
-- **UP-012 Path validator:** reject absolute, traversal, UNC, device and reparse escapes.
+- **UP-012 Path validator (`DONE`, `#14`):** reject absolute, traversal, UNC, device and reparse escapes.
 - **UP-013 Python domain models:** project / release / run / assertion / status types.
 - **UP-014 Test planner:** deterministic plan; no target execution while planning.
 - **UP-015 Run state machine:** legal transitions and terminal states.

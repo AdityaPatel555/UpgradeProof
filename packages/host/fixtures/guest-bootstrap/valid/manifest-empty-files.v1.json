@@ -1,0 +1,10 @@
+{
+  "manifest_version": 1,
+  "run_id": "run_minimal_002",
+  "contract_snapshot": {
+    "path": "contract.snapshot.json",
+    "size_bytes": 128,
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "files": []
+}

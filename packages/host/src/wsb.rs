@@ -5,14 +5,17 @@
 //! performing network operations, or accepting caller-supplied commands or XML fragments.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fs_atomic::{
+    create_unique_temp_file, ensure_destination_absent as ensure_path_absent,
+    publish_new_file_no_overwrite as publish_atomic_no_overwrite,
+    rollback_temp_file as rollback_atomic_temp_file, AtomicPublishError,
+};
 use crate::path::{
-    check_single_dir_no_reparse, has_control_char, is_reparse_or_symlink,
-    is_reserved_windows_device_name, WINDOWS_INVALID_CHARS,
+    check_single_dir_no_reparse, has_control_char, is_reserved_windows_device_name,
+    WINDOWS_INVALID_CHARS,
 };
 #[cfg(windows)]
 use crate::path::{ensure_local_drive, OsStrWideLen};
@@ -29,14 +32,12 @@ pub const GUEST_INPUT_FOLDER: &str = r"C:\UpgradeProof\Input";
 /// Fixed guest mount point for the writable per-run output staging directory.
 pub const GUEST_OUTPUT_FOLDER: &str = r"C:\UpgradeProof\Output";
 
-/// Fixed internally authored guest logon command invoking the future UP-026 bootstrap script.
+/// Fixed internally authored guest logon command invoking the UP-026 bootstrap script.
 pub const GUEST_LOGON_COMMAND: &str = r#"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\UpgradeProof\Input\scripts\Start-UpgradeProofGuest.ps1""#;
 
 /// Maximum UTF-16 code unit count permitted for standard non-extended Win32 directory paths.
 #[cfg(windows)]
 const MAX_WSB_HOST_PATH_UTF16_LEN: usize = 247;
-
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Categorized failure reasons for `.wsb` configuration validation, rendering, and emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +200,10 @@ impl WsbGenerator {
 
         // Re-verify `run_root` immediately before creating the temporary file inside it.
         check_run_root_not_reparse(&verified.run_root)?;
-        let (temp_path, mut temp_file) = create_unique_temp_file(&verified.run_root)?;
+        let (temp_path, mut temp_file) =
+            create_unique_temp_file(&verified.run_root, ".sandbox.wsb.tmp").map_err(|err| {
+                map_atomic_err(err, "failed to create temporary WSB configuration file")
+            })?;
 
         let result = (|| -> Result<(), WsbError> {
             hook(WriteStep::AfterTempCreate, &temp_path)?;
@@ -273,7 +277,7 @@ fn validate_and_render(
     validate_wsb_host_path(&staged.input_root)?;
     validate_wsb_host_path(&staged.output_root)?;
 
-    let verified = manager.verify_initial_staging_for_wsb(staged)?;
+    let verified = manager.verify_initial_staging(staged)?;
 
     let input_str = validate_wsb_host_path(&verified.input_root)?;
     let output_str = validate_wsb_host_path(&verified.output_root)?;
@@ -538,144 +542,32 @@ fn check_run_root_not_reparse(run_root: &Path) -> Result<(), WsbError> {
 }
 
 fn ensure_destination_absent(wsb_path: &Path) -> Result<(), WsbError> {
-    match fs::symlink_metadata(wsb_path) {
-        Ok(_meta) => Err(WsbError::new(
-            WsbErrorKind::AlreadyExists,
-            "sandbox.wsb already exists and will never be overwritten",
-        )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(WsbError::with_io(
-            WsbErrorKind::IoError,
-            "failed to inspect destination sandbox.wsb path",
-            &err,
-        )),
-    }
-}
-
-fn create_unique_temp_file(run_root: &Path) -> Result<(PathBuf, fs::File), WsbError> {
-    let pid = std::process::id();
-    for _attempt in 0..16 {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = run_root.join(format!(".sandbox.wsb.tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(WsbError::with_io(
-                    WsbErrorKind::IoError,
-                    "failed to create temporary WSB configuration file",
-                    &err,
-                ));
-            }
-        }
-    }
-    Err(WsbError::new(
-        WsbErrorKind::IoError,
-        "failed to allocate unique temporary WSB configuration filename",
-    ))
+    ensure_path_absent(wsb_path)
+        .map_err(|err| map_atomic_err(err, "failed to inspect destination sandbox.wsb path"))
 }
 
 fn publish_new_file_no_overwrite(temp_path: &Path, dest_path: &Path) -> Result<(), WsbError> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn MoveFileExW(
-                lp_existing_file_name: *const u16,
-                lp_new_file_name: *const u16,
-                dw_flags: u32,
-            ) -> i32;
-        }
-
-        let src_wide: Vec<u16> = temp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_wide: Vec<u16> = dest_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        // SAFETY: `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 strings.
-        // Passing `dw_flags = 0` (omitting `MOVEFILE_REPLACE_EXISTING`) guarantees Windows refuses
-        // to overwrite any pre-existing file, directory, symlink, or reparse point at `dest_path`.
-        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::AlreadyExists
-                || matches!(err.raw_os_error(), Some(80 | 183))
-            {
-                return Err(WsbError::new(
-                    WsbErrorKind::AlreadyExists,
-                    "sandbox.wsb already exists and will never be overwritten",
-                ));
-            }
-            return Err(WsbError::with_io(
-                WsbErrorKind::IoError,
-                "failed to publish sandbox.wsb atomically without overwrite",
-                &err,
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        fs::hard_link(temp_path, dest_path).map_err(|err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                WsbError::new(
-                    WsbErrorKind::AlreadyExists,
-                    "sandbox.wsb already exists and will never be overwritten",
-                )
-            } else {
-                WsbError::with_io(
-                    WsbErrorKind::IoError,
-                    "failed to publish sandbox.wsb atomically without overwrite",
-                    &err,
-                )
-            }
-        })?;
-        fs::remove_file(temp_path).map_err(|err| {
-            WsbError::with_io(
-                WsbErrorKind::IoError,
-                "published sandbox.wsb but failed to remove temporary file",
-                &err,
-            )
-        })
-    }
+    publish_atomic_no_overwrite(temp_path, dest_path).map_err(|err| {
+        map_atomic_err(
+            err,
+            "failed to publish sandbox.wsb atomically without overwrite",
+        )
+    })
 }
 
 fn rollback_temp_file(temp_path: &Path) -> Result<(), WsbError> {
-    match fs::symlink_metadata(temp_path) {
-        Ok(meta) => {
-            if is_reparse_or_symlink(&meta) || !meta.is_file() {
-                return Err(WsbError::new(
-                    WsbErrorKind::PathEscape,
-                    "temporary WSB file became a symlink, reparse point, or non-file before rollback",
-                ));
-            }
-            fs::remove_file(temp_path).map_err(|err| {
-                WsbError::with_io(
-                    WsbErrorKind::IoError,
-                    "failed to remove temporary WSB file during rollback",
-                    &err,
-                )
-            })
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(WsbError::with_io(
-            WsbErrorKind::IoError,
-            "failed to inspect temporary WSB file during rollback",
-            &err,
-        )),
+    rollback_atomic_temp_file(temp_path)
+        .map_err(|err| map_atomic_err(err, "failed to remove temporary WSB file during rollback"))
+}
+
+fn map_atomic_err(err: AtomicPublishError, io_msg: &str) -> WsbError {
+    match err {
+        AtomicPublishError::AlreadyExists => WsbError::new(
+            WsbErrorKind::AlreadyExists,
+            "sandbox.wsb already exists and will never be overwritten",
+        ),
+        AtomicPublishError::PathEscape(msg) => WsbError::new(WsbErrorKind::PathEscape, msg),
+        AtomicPublishError::Io(io_err) => WsbError::with_io(WsbErrorKind::IoError, io_msg, &io_err),
     }
 }
 
@@ -683,7 +575,11 @@ fn rollback_temp_file(temp_path: &Path) -> Result<(), WsbError> {
 mod tests {
     use super::*;
     use crate::staging::StagingConfig;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -691,7 +587,7 @@ mod tests {
             .expect("clock after epoch")
             .as_nanos();
         let pid = std::process::id();
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("up025_unit_{label}_{pid}_{nanos}_{seq}"));
         fs::create_dir(&dir).expect("create unit temp dir");
         dir

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "run_id": "run_sample_001",
+  "contract_snapshot": {
+    "path": "contract.snapshot.json",
+    "size_bytes": 4096,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "files": [
+    {
+      "path": "artifacts/sample-notes-1.0.0-setup.exe",
+      "kind": "installer",
+      "size_bytes": 2030374,
+      "sha256": "5a9cda563304131695cadd29ae14ac8e4579ec80da9ac84cefa07bd54a08d550"
+    },
+    {
+      "path": "artifacts/sample-notes-2.0.0-setup.exe",
+      "kind": "installer",
+      "size_bytes": 2030306,
+      "sha256": "8de97d6682883ef3b6318878f83be966dfa45d48bc0b22c1a8f89ba6fc6eaefb"
+    },
+    {
+      "path": "scripts/install-previous.ps1",
+      "kind": "script",
+      "size_bytes": 512,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

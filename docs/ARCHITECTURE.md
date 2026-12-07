@@ -59,12 +59,9 @@ Project / release screens, contract feedback, preflight, run timeline, result / 
 - `WsbGenerator` (`render`, `write`) separates XML generation from file creation, revalidates ownership, manager roots, `NeverStarted` lifecycle state, ordinary non-reparse boundary directories, and empty `output/`, escapes all XML text nodes (`&`, `<`, `>`, `"`, `'`), rejects UNC/network/device/`\\?\` paths without stripping `\\?\`, disables `<vGPU>`, `<Networking>`, `<AudioInput>`, `<VideoInput>`, `<ClipboardRedirection>`, `<PrinterRedirection>`, and initial-MVP `<ProtectedClient>` (omitting `<MemoryInMB>`), maps only read-only `input` (`C:\UpgradeProof\Input`) and writable `output` (`C:\UpgradeProof\Output`), emits one fixed guest `<LogonCommand>`, and publishes `<run-root>/sandbox.wsb` without overwriting existing files, symlinks, or reparse points and without launching Windows Sandbox.
 - `PreparedStaging` does not auto-clean on `Drop`; destructive cleanup rejects `GuestQuiescenceState::RunningOrWriting` and `Unknown`, requires `NeverStarted` or host-confirmed `StoppedQuiescent`, never follows symlinks/junctions/reparse points, and leaves guest bootstrap (`UP-026`), Sandbox lifecycle (`UP-027`), and untrusted output collection (`UP-028`) to their dedicated tasks.
 
-### Guest runner
-- Verify staged manifest and file hashes.
-- Execute declared steps inside guest.
-- Capture bounded output.
-- Emit versioned result manifest.
-- Write only inside designated output mapping.
+### Guest runner (`UP-026` bootstrap verifier + M3 execution)
+- **UP-026 Guest bootstrap (`Start-UpgradeProofGuest.ps1`):** Staged into `input/scripts/Start-UpgradeProofGuest.ps1` via `GuestBootstrapAsset::stage` (verified on host by `UP-027` via `bundled_script_sha256()` before launch). Runs in Windows PowerShell 5.1 with no external dependencies, parses `C:\UpgradeProof\Input\manifest.json` with a strict bounded RFC 8259 parser (rejecting duplicate keys and unsupported versions/types), enforces fixed count/size/path/reparse-point limits and non-following tree enumeration, verifies `contract.snapshot.json` and listed payload sizes and streaming SHA-256 digests, and emits one bounded UTF-8 (no BOM) result to `C:\UpgradeProof\Output\guest-result.json` without overwrite (`READY` means staged input verified only; never executes installers, contract `steps`, or target code).
+- **M3 guest execution (`UP-030`–`UP-034`, future):** Will execute declared steps inside guest, capture bounded output, and write step evidence only under the designated output mapping.
 
 ## 5. Run state machine
 

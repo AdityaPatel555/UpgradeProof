@@ -230,7 +230,7 @@ pub(crate) struct VerifiedInitialStaging {
     pub output_root: PathBuf,
 }
 
-/// Categorized failure from [`StagingManager::verify_initial_staging_for_wsb`].
+/// Categorized failure from [`StagingManager::verify_initial_staging`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InitialStagingError {
     InvalidRunId(String),
@@ -577,12 +577,12 @@ impl StagingManager {
     /// layout free of reparse points, remains in [`GuestQuiescenceState::NeverStarted`], and has
     /// an empty `output/` directory.
     pub fn validate_initial_staging(&self, staged: &PreparedStaging) -> Result<(), StagingError> {
-        self.verify_initial_staging_for_wsb(staged)
+        self.verify_initial_staging(staged)
             .map(|_| ())
             .map_err(InitialStagingError::into_staging_error)
     }
 
-    pub(crate) fn verify_initial_staging_for_wsb(
+    pub(crate) fn verify_initial_staging(
         &self,
         staged: &PreparedStaging,
     ) -> Result<VerifiedInitialStaging, InitialStagingError> {

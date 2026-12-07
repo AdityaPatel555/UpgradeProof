@@ -6,7 +6,7 @@ Convert a validated continuity contract into a deterministic run plan, supervise
 ## Phases
 `PREFLIGHT` → `VALIDATE_INPUTS` → `STAGE_INPUTS` → `START_SANDBOX` → `GUEST_BOOTSTRAP` → `INSTALL_PREVIOUS` → `SEED_FIXTURES` → `CAPTURE_BASELINE` → `INSTALL_TARGET` → `VERIFY_POST_UPGRADE` → `COLLECT_EVIDENCE` → `GENERATE_REPORT` → `CLEANUP`.
 
-Every phase has timestamps and a typed outcome. Dependencies are explicit.
+Every phase has timestamps and a typed outcome. Dependencies are explicit. `GUEST_BOOTSTRAP` (`UP-026`) proves only that the guest received and verified the staged `manifest.json`, `contract.snapshot.json`, and listed payload files (`bootstrap_status = "READY"` in `guest-result.json`); it never executes installers or contract `steps` and never implies `PASSED`.
 
 ## Plan model
 Contains run ID, contract hash, artifact hashes, normalized guest actions with structured argv, fixture / assertion IDs, timeout / resource policy, output manifest schema, sandbox profile ID and cleanup policy. Plan generation must not execute target code.

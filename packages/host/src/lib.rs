@@ -22,11 +22,22 @@
 #![warn(missing_docs)]
 
 pub mod error;
+mod fs_atomic;
+pub mod guest;
 pub mod path;
 pub mod staging;
 pub mod wsb;
 
 pub use error::{StagingError, StagingErrorKind};
+pub use guest::{
+    compute_sha256_bytes, compute_sha256_streaming, GuestBootstrapAsset, GuestBootstrapError,
+    GuestBootstrapErrorKind, GuestInputManifest, StagedContractSnapshot, StagedFileKind,
+    StagedPayloadFile, GUEST_BOOTSTRAP_SCRIPT_FILE_NAME, GUEST_BOOTSTRAP_SCRIPT_REL_PATH,
+    GUEST_CONTRACT_SNAPSHOT_FILE_NAME, GUEST_INPUT_MANIFEST_VERSION, GUEST_MANIFEST_FILE_NAME,
+    GUEST_MAX_AGGREGATE_PAYLOAD_BYTES, GUEST_MAX_INDIVIDUAL_FILE_BYTES, GUEST_MAX_MANIFEST_BYTES,
+    GUEST_MAX_PAYLOAD_FILES, GUEST_MAX_RELATIVE_PATH_LEN, GUEST_MAX_RESULT_BYTES,
+    GUEST_RESULT_FILE_NAME, GUEST_RESULT_VERSION,
+};
 pub use path::{
     is_reparse_or_symlink, resolve_confined_path, validate_relative_path, validate_run_id,
     SafeRelativePath, ValidatedRunId, DEFAULT_MAX_RELATIVE_PATH_LEN, DEFAULT_MAX_RUN_ID_LEN,

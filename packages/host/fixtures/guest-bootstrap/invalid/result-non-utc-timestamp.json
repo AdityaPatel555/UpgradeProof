@@ -1,0 +1,12 @@
+{
+  "result_version": 1,
+  "run_id": "run_sample_001",
+  "bootstrap_status": "READY",
+  "manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "contract_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "verified_file_count": 1,
+  "verified_total_bytes": 128,
+  "error_code": null,
+  "message": "All staged input files passed integrity verification.",
+  "completed_at_utc": "2026-12-07T00:00:00+05:30"
+}

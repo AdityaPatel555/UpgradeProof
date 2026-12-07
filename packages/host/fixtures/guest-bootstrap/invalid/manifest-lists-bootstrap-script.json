@@ -1,0 +1,17 @@
+{
+  "manifest_version": 1,
+  "run_id": "run_lists_script",
+  "contract_snapshot": {
+    "path": "contract.snapshot.json",
+    "size_bytes": 128,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "files": [
+    {
+      "path": "scripts/Start-UpgradeProofGuest.ps1",
+      "kind": "script",
+      "size_bytes": 1024,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

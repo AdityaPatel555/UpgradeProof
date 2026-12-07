@@ -1,0 +1,17 @@
+{
+  "manifest_version": 1,
+  "run_id": "run_lists_self",
+  "contract_snapshot": {
+    "path": "contract.snapshot.json",
+    "size_bytes": 128,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "files": [
+    {
+      "path": "manifest.json",
+      "kind": "other",
+      "size_bytes": 100,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

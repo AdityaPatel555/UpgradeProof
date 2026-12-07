@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://upgradeproof.dev/schemas/guest-input-manifest.v1.schema.json",
+  "title": "UpgradeProof Guest Input Manifest v1",
+  "description": "Strict schema for staged Windows Sandbox guest input verification manifests (UP-026). Enforces v1 manifest versioning, validated run IDs, mandatory contract.snapshot.json integrity metadata, safe normalized payload paths, strict 64-character hex SHA-256 digests, bounded per-file size (<= 4 GiB) and file count (<= 512). Additional semantic limits (<= 1 MiB raw manifest bytes, <= 8 GiB aggregate payload bytes, case-insensitive relative path uniqueness, and non-empty/non-BOM UTF-8) are enforced by the host manifest writer and guest bootstrap verifier.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_version",
+    "run_id",
+    "contract_snapshot",
+    "files"
+  ],
+  "properties": {
+    "manifest_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Guest input manifest schema major version. Only version 1 is supported."
+    },
+    "run_id": {
+      "$ref": "#/$defs/run_id"
+    },
+    "contract_snapshot": {
+      "$ref": "#/$defs/contract_snapshot_entry"
+    },
+    "files": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 512,
+      "description": "Deterministic list of staged payload files inside C:\\UpgradeProof\\Input (excluding manifest.json, contract.snapshot.json, and the control script scripts/Start-UpgradeProofGuest.ps1).",
+      "items": {
+        "$ref": "#/$defs/payload_file_entry"
+      }
+    }
+  },
+  "$defs": {
+    "run_id": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "description": "Validated external run identifier aligned with upgradeproof-host validate_run_id().",
+      "allOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$"
+        },
+        {
+          "not": {
+            "pattern": "\\.\\."
+          }
+        },
+        {
+          "not": {
+            "pattern": "\\.$"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\..*)?$"
+          }
+        }
+      ]
+    },
+    "sha256_hex": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "Exact 64-character hexadecimal SHA-256 digest without prefix."
+    },
+    "safe_relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 260,
+      "description": "Safe relative path inside C:\\UpgradeProof\\Input; rejects absolute, traversal, UNC, device, ADS, control chars, trailing dots/spaces, empty segments, and reserved Windows device names.",
+      "allOf": [
+        {
+          "not": {
+            "pattern": "[\\x00-\\x1f\\x7f]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^\\s"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^[/\\\\]"
+          }
+        },
+        {
+          "not": {
+            "pattern": ":"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[/\\\\]{2}|[/\\\\]$"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])\\.\\.($|[/\\\\])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])\\.($|[/\\\\])"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[*<>?|\"]"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[\\s.]([/\\\\]|$)"
+          }
+        },
+        {
+          "not": {
+            "pattern": "(^|[/\\\\])(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.[^/\\\\]*)?($|[/\\\\])"
+          }
+        }
+      ]
+    },
+    "contract_snapshot_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "const": "contract.snapshot.json",
+          "description": "Canonical relative path to the staged contract snapshot inside C:\\UpgradeProof\\Input."
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967296,
+          "description": "Exact byte length of contract.snapshot.json (1 byte ..= 4 GiB)."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    },
+    "payload_file_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/safe_relative_path"
+            },
+            {
+              "not": {
+                "pattern": "^(?:[Mm][Aa][Nn][Ii][Ff][Ee][Ss][Tt]\\.[Jj][Ss][Oo][Nn]|[Cc][Oo][Nn][Tt][Rr][Aa][Cc][Tt]\\.[Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt]\\.[Jj][Ss][Oo][Nn]|[Ss][Cc][Rr][Ii][Pp][Tt][Ss][/\\\\][Ss][Tt][Aa][Rr][Tt]-[Uu][Pp][Gg][Rr][Aa][Dd][Ee][Pp][Rr][Oo][Oo][Ff][Gg][Uu][Ee][Ss][Tt]\\.[Pp][Ss]1)$"
+              }
+            }
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "installer",
+            "script",
+            "fixture",
+            "tool",
+            "other"
+          ],
+          "description": "Staged input payload role; informational only during UP-026 and never executed by the guest bootstrap."
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967296,
+          "description": "Exact byte length of the staged payload file (0 bytes ..= 4 GiB)."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    }
+  }
+}

@@ -15,7 +15,7 @@ pub const DEFAULT_MAX_RUN_ID_LEN: usize = 64;
 /// Default maximum allowed relative path length aligned with `upgradeproof.security.paths`.
 pub const DEFAULT_MAX_RELATIVE_PATH_LEN: usize = 260;
 
-const WINDOWS_INVALID_CHARS: [char; 6] = ['<', '>', '"', '|', '?', '*'];
+pub(crate) const WINDOWS_INVALID_CHARS: [char; 6] = ['<', '>', '"', '|', '?', '*'];
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -80,13 +80,13 @@ impl SafeRelativePath {
     }
 }
 
-fn is_reserved_windows_device_name(segment: &str) -> bool {
+pub(crate) fn is_reserved_windows_device_name(segment: &str) -> bool {
     let stem = segment.split('.').next().unwrap_or(segment);
     let upper = stem.to_ascii_uppercase();
     WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
 }
 
-fn has_control_char(value: &str) -> bool {
+pub(crate) fn has_control_char(value: &str) -> bool {
     value
         .chars()
         .any(|ch| (ch as u32) < 32 || (ch as u32) == 127)
@@ -610,7 +610,7 @@ pub(crate) fn normalize_canonical_local_path(canonical: PathBuf) -> Result<PathB
 }
 
 #[cfg(windows)]
-trait OsStrWideLen {
+pub(crate) trait OsStrWideLen {
     fn encode_wide_len(&self) -> usize;
 }
 
@@ -632,6 +632,11 @@ fn strip_verbatim_disk_prefix(path: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_local_drive(drive_letter: u8) -> Result<(), StagingError> {
+    win_fs::ensure_local_drive(drive_letter)
 }
 
 /// Compares two paths component-by-component (case-insensitively on Windows).

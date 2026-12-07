@@ -33,18 +33,23 @@ Windows Sandbox is the first real execution backend. It is a disposable Windows 
     11. `sandbox.resources.cpu.recommended`: Recommended `4+` physical CPU cores with hyper-threading (`logical_processors > physical_cores` and `>= 8`).
 - **Partial failures, privacy, and read-only command policy:** Independent probes continue when another query fails, isolating failures as `UNKNOWN`. Subprocess-backed PowerShell queries execute only fixed internally authored read-only scripts with sequence `argv`, `shell=False`, short timeouts, bounded stdout/stderr, and strict JSON allowlisting. Capability records never expose full paths, usernames, environment variables, hardware serials, raw stderr, or arbitrary command output, and UP-023 never enables Windows features or starts Windows Sandbox.
 
-## `.wsb` security baseline
-Generate a per-run config:
-- `<Networking>Disable</Networking>`.
-- Disable clipboard, audio input, video input and printer redirection.
-- Enable Protected Client only where supported and validated.
-- Disable virtual GPU initially unless a validated app requires it; document trade-off.
-- Set guest memory limit based on host capability.
-- Map only a unique per-run input directory read-only.
-- Map only a unique empty per-run output directory read-write.
-- Logon command starts a bootstrap script from read-only input mapping.
+## `.wsb` security baseline (`UP-025`)
+`upgradeproof-host` (`WsbGenerator::render`, `WsbGenerator::write`, `GeneratedWsb`, `WsbError`, `WsbErrorKind`, and `StagingManager::validate_initial_staging`) generates a deterministic, hardened per-run `<Configuration>` XML document from a verified `PreparedStaging` handle without launching Windows Sandbox, spawning subprocesses, or performing network operations:
 
-Validate exact WSB elements and compatibility against current official Microsoft docs. Do not copy config XML without testing it on target Windows build.
+- **Explicitly disabled baseline settings (Microsoft canonical tag spellings):**
+  - `<vGPU>Disable</vGPU>` (forces software rendering via WARP rather than exposing host GPU virtualization; avoids GPU attack surface in MVP).
+  - `<Networking>Disable</Networking>`.
+  - `<AudioInput>Disable</AudioInput>`, `<VideoInput>Disable</VideoInput>`, `<ClipboardRedirection>Disable</ClipboardRedirection>`, `<PrinterRedirection>Disable</PrinterRedirection>`.
+  - **Protected Client (`<ProtectedClient>Disable</ProtectedClient>`):** Explicitly disabled for the initial MVP profile. Do not enable `ProtectedClient` until compatibility has been validated against the actual sample upgrade workflow on a supported Windows host; security benefits alone do not justify unvalidated breakage.
+- **Memory configuration decision:** `<MemoryInMB>` is intentionally omitted in the initial MVP profile rather than synthesizing an unvalidated host-to-guest allocation formula or reading environment variables. Explicit host-capability-based memory sizing remains a future integration decision.
+- **Minimal mapped folders (exactly two):**
+  1. Verified canonical `PreparedStaging.input_root` -> `C:\UpgradeProof\Input` with `<ReadOnly>true</ReadOnly>`.
+  2. Verified canonical `PreparedStaging.output_root` -> `C:\UpgradeProof\Output` with `<ReadOnly>false</ReadOnly>`.
+  Never map the app-data root, `UpgradeProof` parent, `runs` directory, full per-run root, home directory, source repository, drive root, or any extra host folder.
+- **Fixed guest logon command:** Emits one internally authored `<LogonCommand><Command>` invoking `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\UpgradeProof\Input\scripts\Start-UpgradeProofGuest.ps1"` (implemented later by `UP-026`). Callers cannot inject executables, PowerShell arguments, script paths, guest destinations, or raw XML fragments.
+- **Mandatory staging validation, XML escaping & path safety:** Prior to rendering or writing, `WsbGenerator` revalidates manager root identities, run ID, `PreparedStaging` ownership, `GuestQuiescenceState::NeverStarted`, non-reparse ordinary directories (`run_root`, `input/`, `input/artifacts/`, `input/scripts/`, `output/`), and empty `output/`. All XML text nodes pass through strict entity escaping (`&`, `<`, `>`, `"`, `'`), no DTD/entity/stylesheet/URL/host-metadata is emitted, and host mapping paths must be absolute local drive paths within standard Win32 directory bounds (`UTF-16 len < 248`), rejecting UNC, remote/network, NT device, and `\\?\` extended-length paths without blindly stripping `\\?\`.
+- **Safe no-overwrite generation & startup separation:** `WsbGenerator::write()` revalidates layout immediately before publishing `<run-root>/sandbox.wsb` (outside both mapped folders) via a uniquely created temporary file in `run_root` followed by non-overwriting atomic publish (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows; `hard_link` + unlink on Unix). Existing regular files, directories, symlinks, and reparse points at `sandbox.wsb` fail closed (`AlreadyExists`), failed attempts roll back only the current temporary file without touching pre-existing run files or sibling runs, and Windows Sandbox launch remains strictly separated in `UP-027`.
+- **Remaining TOCTOU & quiescence boundaries:** Pre-open/pre-publish validation and handle identity checks reduce tampering risk on host-controlled staging roots, but cannot prevent arbitrary out-of-band concurrent host filesystem changes between `.wsb` write and Sandbox startup (`UP-027`); callers must preserve `NeverStarted` exclusive run ownership until `UP-027` launches and later confirms `StoppedQuiescent`.
 
 ## Per-run staging layout
 
@@ -77,7 +82,7 @@ Rust host staging lives in the standalone library crate `upgradeproof-host` (`pa
 - **Confined relative-path helpers:** `StagingManager::resolve_input_path()`, `StagingManager::resolve_output_path()`, and `resolve_confined_path()` enforce UP-012-equivalent lexical rules independently in Rust and inspect each existing component for symlinks/junctions/reparse points so paths resolve strictly inside `input/` or `output/`.
 - **Quiescent-only confined cleanup:** `PreparedStaging` never auto-deletes on `Drop`. Cleanup (`cleanup_run()` / `cleanup_run_with_state()`) requires `GuestQuiescenceState::NeverStarted` or `StoppedQuiescent` and rejects `RunningOrWriting` and `Unknown` (`RunNotQuiescent`). Cleanup revalidates canonical root identity, refuses reparse-replaced boundary roots (`run_root`, `input`, `output`), never deletes parents or sibling runs, and never follows symlinks/junctions/reparse points inside a run (`ReparseCleanupPolicy::UnlinkWithoutTraversing` removes only the link entry itself and reports it in `CleanupReport`; `FailClosed` aborts immediately).
 - **Trust boundary & remaining TOCTOU limits:** `GuestQuiescenceState` enforces host state discipline rather than an OS kernel lock; `UP-027` is responsible for genuinely confirming Sandbox process/job termination before marking `StoppedQuiescent`. While root-identity handle checks detect root swaps, relative-path checks remain pre-open rather than race-free handle-pinned traversal (`openat`/handle-relative resolution), so `input/`/`output/` inspection and cleanup must only occur while host-controlled and quiescent.
-- **API handoff (`UP-025`–`UP-028`):** `UP-025` reads `PreparedStaging.{run_root, input_root, output_root}` to generate `sandbox.wsb`; `UP-026` populates `input/` via `resolve_input_path()` / `input_artifacts_root()` / `input_scripts_root()`; `UP-027` drives `mark_guest_running()`, `mark_guest_unknown()`, `mark_guest_stopped_quiescent()`, and `cleanup_run()`; `UP-028` collects `output_root` only after `StoppedQuiescent` is confirmed.
+- **API handoff (`UP-025`–`UP-028`):** `UP-025` (`WsbGenerator::render` / `WsbGenerator::write`) revalidates `PreparedStaging` ownership, `NeverStarted` state, non-reparse boundaries, and empty `output/` to emit `<run-root>/sandbox.wsb`; `UP-026` populates `input/` via `resolve_input_path()` / `input_artifacts_root()` / `input_scripts_root()`; `UP-027` drives `mark_guest_running()`, `mark_guest_unknown()`, `mark_guest_stopped_quiescent()`, and `cleanup_run()`; `UP-028` collects `output_root` only after `StoppedQuiescent` is confirmed.
 
 ## Guest bootstrap
 1. Validate folders and manifest hash.

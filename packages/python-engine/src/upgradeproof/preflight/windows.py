@@ -171,6 +171,8 @@ _SUPPORTED_PRODUCT_SKUS: MappingProxyType[int, str] = MappingProxyType(
         165: "pro_education",  # PRODUCT_PRO_FOR_EDUCATION_N
         171: "enterprise",  # PRODUCT_ENTERPRISE_G
         172: "enterprise",  # PRODUCT_ENTERPRISE_G_N
+        202: "se",  # PRODUCT_CLOUDEDITIONN
+        203: "se",  # PRODUCT_CLOUDEDITION
     }
 )
 
@@ -180,6 +182,8 @@ _UNSUPPORTED_PRODUCT_SKUS: MappingProxyType[int, str] = MappingProxyType(
         99: "home",  # PRODUCT_CORE_COUNTRYSPECIFIC
         100: "home",  # PRODUCT_CORE_SINGLELANGUAGE
         101: "home",  # PRODUCT_CORE
+        178: "s_mode",  # PRODUCT_CLOUD
+        179: "s_mode",  # PRODUCT_CLOUDN
     }
 )
 
@@ -200,26 +204,26 @@ _FEATURE_STATES_PENDING_OR_UNKNOWN: frozenset[str] = frozenset(
     }
 )
 
-_VM_MANUFACTURER_MARKERS: tuple[str, ...] = (
-    "vmware",
-    "qemu",
-    "innotek",
-    "parallels",
-    "xen",
-    "bochs",
-    "nutanix",
+_VM_MANUFACTURER_RE = re.compile(
+    r"\b(?:vmware|qemu|innotek|parallels|xen|bochs|nutanix|bhyve)\b",
+    re.IGNORECASE,
 )
-_VM_MODEL_MARKERS: tuple[str, ...] = (
-    "virtual machine",
-    "vmware",
-    "virtualbox",
-    "qemu",
-    "kvm",
-    "bochs",
-    "hvm domu",
-    "parallels",
-    "google compute engine",
+_VM_MODEL_RE = re.compile(
+    r"\b(?:virtual machine|xen|bochs|hvm domu|google compute engine|bhyve|openstack|kvm)\b"
+    r"|\b(?:vmware|virtualbox|qemu|parallels)"
+    r"|\bstandard pc \((?:i440fx|q35)\b",
+    re.IGNORECASE,
 )
+_VM_BIOS_RE = re.compile(
+    r"\b(?:vmware|virtualbox|qemu|bochs|parallels|nutanix|bhyve|hyper-v uefi)\b"
+    r"|\b(?:vbox|vrtual)\s*-",
+    re.IGNORECASE,
+)
+_VM_BASEBOARD_RE = re.compile(
+    r"\b(?:virtual machine|vmware|virtualbox|innotek|qemu|bochs|parallels|nutanix|bhyve|440bx desktop reference platform)\b",
+    re.IGNORECASE,
+)
+_MAX_OPTIONAL_CIM_RECORDS: int = 16
 
 # Fixed, internally authored, strictly read-only PowerShell scripts (no user interpolation,
 # single-quoted only so CreateProcess argv quoting never strips inner quotes).
@@ -251,8 +255,12 @@ _VIRTUALIZATION_QUERY_SCRIPT: str = (
     "$procs = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop | "
     "Select-Object VMMonitorModeExtensions, SecondLevelAddressTranslationExtensions, VirtualizationFirmwareEnabled); "
     "$cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop | "
-    "Select-Object HypervisorPresent, Manufacturer, Model; "
-    "[pscustomobject]@{ processors = $procs; computer_system = $cs } | ConvertTo-Json -Depth 4 -Compress"
+    "Select-Object HypervisorPresent, Manufacturer, Model, SystemFamily; "
+    "$bios = try { @(Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue | "
+    "Select-Object Manufacturer, SMBIOSBIOSVersion, Version) } catch { @() }; "
+    "$bb = try { @(Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue | "
+    "Select-Object Manufacturer, Product) } catch { @() }; "
+    "[pscustomobject]@{ processors = $procs; computer_system = $cs; bios = $bios; baseboard = $bb } | ConvertTo-Json -Depth 4 -Compress"
 )
 
 
@@ -496,16 +504,59 @@ def _parse_bounded_json_object(
     return parsed
 
 
-def _classify_vm_from_system_info(manufacturer: Any, model: Any) -> bool | None:
-    mfg = manufacturer.strip().lower() if isinstance(manufacturer, str) else ""
-    mdl = model.strip().lower() if isinstance(model, str) else ""
-    if not mfg and not mdl:
-        return None
-    if any(marker in mfg for marker in _VM_MANUFACTURER_MARKERS):
-        return True
-    if any(marker in mdl for marker in _VM_MODEL_MARKERS):
-        return True
+def _records_match_vm_pattern(
+    records: Sequence[Mapping[str, Any]],
+    keys: tuple[str, ...],
+    pattern: re.Pattern[str],
+) -> bool:
+    for record in records:
+        for key in keys:
+            raw_val = record.get(key)
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if cleaned and pattern.search(cleaned):
+                    return True
     return False
+
+
+def _classify_vm_from_system_info(
+    manufacturer: Any,
+    model: Any,
+    *,
+    system_family: Any = None,
+    bios_records: Sequence[Mapping[str, Any]] = (),
+    baseboard_records: Sequence[Mapping[str, Any]] = (),
+    hypervisor_present: bool | None = None,
+) -> bool | None:
+    """Conservatively classifies VM indicators; returns True only on reliable VM evidence, else None."""
+    mfg = manufacturer.strip() if isinstance(manufacturer, str) else ""
+    mdl = model.strip() if isinstance(model, str) else ""
+    family = system_family.strip() if isinstance(system_family, str) else ""
+
+    if mfg and _VM_MANUFACTURER_RE.search(mfg):
+        return True
+    if mdl and _VM_MODEL_RE.search(mdl):
+        return True
+    if family and _VM_MODEL_RE.search(family):
+        return True
+
+    bios_match = _records_match_vm_pattern(
+        bios_records,
+        ("Manufacturer", "SMBIOSBIOSVersion", "Version"),
+        _VM_BIOS_RE,
+    )
+    baseboard_match = _records_match_vm_pattern(
+        baseboard_records,
+        ("Manufacturer", "Product"),
+        _VM_BASEBOARD_RE,
+    )
+    # Require independent DMI or hypervisor corroboration so a single BIOS/BaseBoard
+    # string cannot establish VM classification on its own.
+    if bios_match and baseboard_match:
+        return True
+    if (bios_match or baseboard_match) and hypervisor_present is True:
+        return True
+    return None
 
 
 def parse_sandbox_feature_output(
@@ -564,6 +615,22 @@ def _aggregate_processor_bool(processors: Sequence[Mapping[str, Any]], key: str)
     return all(values)
 
 
+def _extract_optional_cim_records(
+    raw_value: Any,
+) -> list[Mapping[str, Any]] | HostProbeFailure:
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, Mapping):
+        return [raw_value]
+    if isinstance(raw_value, Sequence) and not isinstance(raw_value, (str, bytes, bytearray)):
+        if len(raw_value) > _MAX_OPTIONAL_CIM_RECORDS:
+            return HostProbeFailure("malformed_output")
+        if not all(isinstance(item, Mapping) for item in raw_value):
+            return HostProbeFailure("malformed_output")
+        return list(raw_value)
+    return HostProbeFailure("malformed_output")
+
+
 def parse_virtualization_output(
     raw_output: bytes | str,
     *,
@@ -596,6 +663,13 @@ def parse_virtualization_output(
     else:
         return HostProbeFailure("malformed_output")
 
+    bios_records = _extract_optional_cim_records(parsed.get("bios"))
+    if isinstance(bios_records, HostProbeFailure):
+        return bios_records
+    baseboard_records = _extract_optional_cim_records(parsed.get("baseboard"))
+    if isinstance(baseboard_records, HostProbeFailure):
+        return baseboard_records
+
     vm_mon = _aggregate_processor_bool(proc_list, "VMMonitorModeExtensions")
     slat = _aggregate_processor_bool(proc_list, "SecondLevelAddressTranslationExtensions")
     virt_fw = _aggregate_processor_bool(proc_list, "VirtualizationFirmwareEnabled")
@@ -603,6 +677,10 @@ def parse_virtualization_output(
     running_in_vm = _classify_vm_from_system_info(
         cs_map.get("Manufacturer"),
         cs_map.get("Model"),
+        system_family=cs_map.get("SystemFamily"),
+        bios_records=bios_records,
+        baseboard_records=baseboard_records,
+        hypervisor_present=hypervisor,
     )
 
     return VirtualizationObservation(
@@ -1408,7 +1486,13 @@ def _evaluate_virtualization_records(
 
     # Evaluate firmware virtualization & VM nested virtualization safety.
     if running_in_vm is True:
-        if nested_verified is True and virt_fw is True and vm_mon is True and slat is True:
+        if (
+            nested_verified is True
+            and hypervisor is True
+            and virt_fw is True
+            and vm_mon is True
+            and slat is True
+        ):
             fw_record = CapabilityRecord(
                 id=CAPABILITY_VIRTUALIZATION_FIRMWARE,
                 name=fw_name,
@@ -1442,15 +1526,40 @@ def _evaluate_virtualization_records(
             observed=fw_observed,
         )
     elif virt_fw is True:
-        fw_record = CapabilityRecord(
-            id=CAPABILITY_VIRTUALIZATION_FIRMWARE,
-            name=fw_name,
-            state=CapabilityState.AVAILABLE,
-            required=True,
-            message="Hardware virtualization is enabled in host firmware.",
-            expected=fw_expected,
-            observed=fw_observed,
-        )
+        if running_in_vm is False or hypervisor is False:
+            fw_record = CapabilityRecord(
+                id=CAPABILITY_VIRTUALIZATION_FIRMWARE,
+                name=fw_name,
+                state=CapabilityState.AVAILABLE,
+                required=True,
+                message="Hardware virtualization is enabled in host firmware.",
+                expected=fw_expected,
+                observed=fw_observed,
+            )
+        elif nested_verified is True and hypervisor is True and vm_mon is True and slat is True:
+            fw_record = CapabilityRecord(
+                id=CAPABILITY_VIRTUALIZATION_FIRMWARE,
+                name=fw_name,
+                state=CapabilityState.AVAILABLE,
+                required=True,
+                message="Hardware virtualization is enabled with verified nested virtualization support.",
+                expected=fw_expected,
+                observed=fw_observed,
+            )
+        else:
+            fw_record = CapabilityRecord(
+                id=CAPABILITY_VIRTUALIZATION_FIRMWARE,
+                name=fw_name,
+                state=CapabilityState.UNKNOWN,
+                required=True,
+                message=(
+                    "VirtualizationFirmwareEnabled is true while host VM status is indeterminate "
+                    "and a hypervisor is present or unknown; cannot verify bare-metal firmware or "
+                    "nested virtualization reliably."
+                ),
+                expected=fw_expected,
+                observed=fw_observed,
+            )
     elif hypervisor is True:
         fw_record = CapabilityRecord(
             id=CAPABILITY_VIRTUALIZATION_FIRMWARE,

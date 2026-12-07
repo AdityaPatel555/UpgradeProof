@@ -55,6 +55,7 @@ from upgradeproof.preflight.windows import (
     VirtualizationObservation,
     WindowsEditionObservation,
     WindowsOsObservation,
+    _classify_vm_from_system_info,
     parse_sandbox_feature_output,
     parse_virtualization_output,
 )
@@ -175,9 +176,14 @@ def test_ready_windows_11_pro_host() -> None:
         ("EnterpriseN", 27, "enterprise"),
         ("ProfessionalEducation", 164, "pro_education"),
         ("CloudEdition", None, "se"),
+        ("CloudEdition", 203, "se"),
+        ("CloudEditionN", None, "se"),
+        ("CloudEditionN", 202, "se"),
         ("Education", 121, "education"),
         ("EducationN", 122, "education"),
         (None, 48, "pro"),
+        (None, 203, "se"),
+        (None, 202, "se"),
     ],
 )
 def test_supported_editions_with_recommendations_unavailable_yields_degraded(
@@ -214,12 +220,22 @@ def test_supported_editions_with_recommendations_unavailable_yields_degraded(
         ("CoreCountrySpecific", 99, CapabilityState.UNAVAILABLE),
         ("Home", None, CapabilityState.UNAVAILABLE),
         ("Cloud", None, CapabilityState.UNAVAILABLE),
+        ("Cloud", 178, CapabilityState.UNAVAILABLE),
+        ("CloudN", 179, CapabilityState.UNAVAILABLE),
+        (None, 178, CapabilityState.UNAVAILABLE),
+        (None, 179, CapabilityState.UNAVAILABLE),
         ("Starter", None, CapabilityState.UNAVAILABLE),
         ("ServerStandard", None, CapabilityState.UNAVAILABLE),
         (None, 101, CapabilityState.UNAVAILABLE),
         ("Windows 11 Home Promotional Edition", None, CapabilityState.UNKNOWN),
         ("UnknownOEM", None, CapabilityState.UNKNOWN),
         ("Professional", 101, CapabilityState.UNKNOWN),  # conflicting ID vs SKU
+        ("CloudEdition", 178, CapabilityState.UNKNOWN),  # SE vs Windows 10 S/Cloud SKU
+        ("CloudEditionN", 179, CapabilityState.UNKNOWN),  # SE N vs Cloud N SKU
+        ("Cloud", 203, CapabilityState.UNKNOWN),  # S-mode ID vs Windows 11 SE SKU
+        ("CloudN", 202, CapabilityState.UNKNOWN),  # S-mode N ID vs Windows 11 SE N SKU
+        ("CloudEdition", 101, CapabilityState.UNKNOWN),  # SE ID vs Home SKU
+        ("Core", 203, CapabilityState.UNKNOWN),  # Home ID vs SE SKU
     ],
 )
 def test_home_unsupported_and_unrecognized_editions_blocked(
@@ -234,6 +250,60 @@ def test_home_unsupported_and_unrecognized_editions_blocked(
     assert result.status is PreflightStatus.BLOCKED
     assert result.can_execute is False
     assert _cap_state(result, CAPABILITY_EDITION_SUPPORTED) is expected_state
+
+
+@pytest.mark.parametrize(
+    ("sku", "expected_state", "expected_family", "expected_preflight_status"),
+    [
+        (203, CapabilityState.AVAILABLE, "se", PreflightStatus.READY),
+        (202, CapabilityState.AVAILABLE, "se", PreflightStatus.READY),
+        (178, CapabilityState.UNAVAILABLE, "s_mode", PreflightStatus.BLOCKED),
+        (179, CapabilityState.UNAVAILABLE, "s_mode", PreflightStatus.BLOCKED),
+    ],
+)
+def test_windows_11_se_sku_fallback_and_s_mode_distinction(
+    monkeypatch: pytest.MonkeyPatch,
+    sku: int,
+    expected_state: CapabilityState,
+    expected_family: str,
+    expected_preflight_status: PreflightStatus,
+) -> None:
+    def _no_edition_reg(_path: str, _names: tuple[str, ...]) -> dict[str, Any]:
+        return {"CurrentMajorVersionNumber": 10, "CurrentMinorVersionNumber": 0}
+
+    monkeypatch.setattr(windows_mod, "_query_registry_values", _no_edition_reg)
+    monkeypatch.setattr(windows_mod, "_query_product_sku_win32", lambda _maj, _min: sku)
+
+    edition_obs = SystemWindowsHostProbe().probe_windows_edition()
+    assert edition_obs == WindowsEditionObservation(edition_id=None, product_sku=sku)
+
+    result = inspect_windows_preflight(
+        probe=_FakeProbe(edition_obs=edition_obs),
+        evaluated_at=T0,
+    )
+    assert result.status is expected_preflight_status
+    cap = result.get_capability(CAPABILITY_EDITION_SUPPORTED)
+    assert cap is not None
+    assert cap.state is expected_state
+    assert dict(cap.observed) == {
+        "edition_id": None,
+        "normalized_edition": expected_family,
+        "product_sku": sku,
+    }
+
+    # Also verify registry HostProbeError falls back cleanly to GetProductInfo SKU.
+    def _deny_edition_reg(_path: str, _names: tuple[str, ...]) -> dict[str, Any]:
+        raise windows_mod.HostProbeError("permission_denied")
+
+    monkeypatch.setattr(windows_mod, "_query_registry_values", _deny_edition_reg)
+    reg_err_obs = SystemWindowsHostProbe().probe_windows_edition()
+    assert reg_err_obs == WindowsEditionObservation(edition_id=None, product_sku=sku)
+    reg_err_res = inspect_windows_preflight(
+        probe=_FakeProbe(edition_obs=reg_err_obs),
+        evaluated_at=T0,
+    )
+    assert reg_err_res.status is expected_preflight_status
+    assert _cap_state(reg_err_res, CAPABILITY_EDITION_SUPPORTED) is expected_state
 
 
 def test_unsupported_os_distinguishes_windows_10_platform_from_product_policy() -> None:
@@ -572,7 +642,7 @@ def test_virtualization_extensions_firmware_hypervisor_and_vm_cases() -> None:
     assert vm_unverified.status is PreflightStatus.BLOCKED
     assert _cap_state(vm_unverified, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
 
-    # 14c. CIM parser distinguishes Surface bare metal from Hyper-V Virtual Machine & handles multi-socket CPUs
+    # 14c. CIM parser keeps unrecognized OEM strings indeterminate (None) rather than bare metal (False)
     surface_parsed = parse_virtualization_output(
         json.dumps(
             {
@@ -601,8 +671,14 @@ def test_virtualization_extensions_firmware_hypervisor_and_vm_cases() -> None:
         slat_extensions=True,
         virtualization_firmware_enabled=True,
         hypervisor_present=True,
-        running_in_vm=False,
+        running_in_vm=None,
     )
+    surface_result = inspect_windows_preflight(
+        probe=_FakeProbe(virt_obs=surface_parsed),
+        evaluated_at=T0,
+    )
+    assert surface_result.status is PreflightStatus.BLOCKED
+    assert _cap_state(surface_result, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
     hyperv_vm_parsed = parse_virtualization_output(
         json.dumps(
             {
@@ -628,6 +704,355 @@ def test_virtualization_extensions_firmware_hypervisor_and_vm_cases() -> None:
         hypervisor_present=True,
         running_in_vm=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "model"),
+    [
+        ("Dell Inc.", "XPS 15"),
+        ("Microsoft Corporation", "Surface Laptop 5"),
+        ("HP", "Victus by HP Gaming Laptop 15-fa2xxx"),
+        ("Amazon EC2", "c5.metal"),
+        ("PrivateCorpOEM", "CustomWorkstation-01"),
+        ("Nexen Corp", "Xenon Pro"),
+        ("", ""),
+        ("   ", "   "),
+        (None, None),
+        (123, ["unexpected"]),
+    ],
+)
+def test_classify_vm_from_system_info_never_classifies_unknown_as_bare_metal(
+    manufacturer: Any,
+    model: Any,
+) -> None:
+    assert _classify_vm_from_system_info(manufacturer, model) is None
+
+    parsed = parse_virtualization_output(
+        json.dumps(
+            {
+                "processors": [
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": True,
+                    }
+                ],
+                "computer_system": {
+                    "HypervisorPresent": False,
+                    "Manufacturer": manufacturer,
+                    "Model": model,
+                },
+            }
+        )
+    )
+    assert isinstance(parsed, VirtualizationObservation)
+    assert parsed.running_in_vm is None
+
+
+def test_vm_detection_across_system_family_bios_and_baseboard_boundaries() -> None:
+    # Unambiguous Win32_ComputerSystem markers establish running_in_vm=True.
+    for cs in (
+        {"Manufacturer": "VMware, Inc.", "Model": "Custom", "HypervisorPresent": True},
+        {"Manufacturer": "QEMU", "Model": "Standard PC (Q35 + ICH9, 2009)", "HypervisorPresent": True},
+        {"Manufacturer": "innotek GmbH", "Model": "Custom", "HypervisorPresent": True},
+        {"Manufacturer": "Custom", "Model": "VMware7,1", "HypervisorPresent": True},
+        {"Manufacturer": "Custom", "Model": "Google Compute Engine", "HypervisorPresent": True},
+        {"Manufacturer": "Custom", "Model": "Custom", "SystemFamily": "Virtual Machine", "HypervisorPresent": False},
+    ):
+        obs = parse_virtualization_output(
+            json.dumps(
+                {
+                    "processors": [
+                        {
+                            "VMMonitorModeExtensions": True,
+                            "SecondLevelAddressTranslationExtensions": True,
+                            "VirtualizationFirmwareEnabled": True,
+                        }
+                    ],
+                    "computer_system": cs,
+                }
+            )
+        )
+        assert isinstance(obs, VirtualizationObservation)
+        assert obs.running_in_vm is True
+
+    # Single ambiguous BIOS/BaseBoard strings MUST NOT establish running_in_vm=True.
+    ambiguous_cases: list[dict[str, Any]] = [
+        {"bios": [{"Manufacturer": "AMI", "SMBIOSBIOSVersion": "F.08", "Version": "ALASKA - 1072009"}], "hp": False},
+        {"bios": [{"Manufacturer": "SeaBIOS", "SMBIOSBIOSVersion": "rel-1.16.0", "Version": "SeaBIOS"}], "hp": True},
+        {"bios": [{"Manufacturer": "EDK II", "SMBIOSBIOSVersion": "OVMF", "Version": "OVMF"}], "hp": True},
+        {"bios": [{"Manufacturer": "Phoenix Technologies LTD", "SMBIOSBIOSVersion": "VBOX200"}], "hp": True},
+        {"baseboard": [{"Manufacturer": "Oracle Corporation", "Product": "Server X8-2"}], "hp": True},
+        {"baseboard": [{"Manufacturer": "Microsoft Corporation", "Product": "Surface Laptop 5"}], "hp": True},
+        {"baseboard": [{"Manufacturer": "Intel Corporation", "Product": "440BX"}], "hp": True},
+        # Single unambiguous BIOS/BaseBoard VM marker contradicted by HypervisorPresent=False or missing hypervisor.
+        {"bios": [{"Version": "VBOX   - 1"}], "hp": False},
+        {"bios": [{"Version": "VBOX   - 1"}], "hp": None},
+        {"baseboard": [{"Product": "440BX Desktop Reference Platform"}], "hp": False},
+        {"baseboard": [{"Product": "440BX Desktop Reference Platform"}], "hp": None},
+    ]
+    for case in ambiguous_cases:
+        obs = parse_virtualization_output(
+            json.dumps(
+                {
+                    "processors": [
+                        {
+                            "VMMonitorModeExtensions": True,
+                            "SecondLevelAddressTranslationExtensions": True,
+                            "VirtualizationFirmwareEnabled": True,
+                        }
+                    ],
+                    "computer_system": {
+                        "HypervisorPresent": case["hp"],
+                        "Manufacturer": "Dell Inc.",
+                        "Model": "Precision 5570",
+                    },
+                    "bios": case.get("bios"),
+                    "baseboard": case.get("baseboard"),
+                }
+            )
+        )
+        assert isinstance(obs, VirtualizationObservation)
+        assert obs.running_in_vm is None
+
+    # Corroborated BIOS + BaseBoard OR unambiguous BIOS/BaseBoard + HypervisorPresent=True establishes VM=True.
+    corroborated_dmi = parse_virtualization_output(
+        json.dumps(
+            {
+                "processors": [
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": True,
+                    }
+                ],
+                "computer_system": {
+                    "HypervisorPresent": False,
+                    "Manufacturer": "CustomOEM",
+                    "Model": "Workstation",
+                },
+                "bios": [{"Version": "VBOX   - 1"}],
+                "baseboard": [{"Manufacturer": "Oracle Corporation", "Product": "VirtualBox"}],
+            }
+        )
+    )
+    assert isinstance(corroborated_dmi, VirtualizationObservation)
+    assert corroborated_dmi.running_in_vm is True
+
+    corroborated_hypervisor = parse_virtualization_output(
+        json.dumps(
+            {
+                "processors": [
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": True,
+                    }
+                ],
+                "computer_system": {
+                    "HypervisorPresent": True,
+                    "Manufacturer": "CustomOEM",
+                    "Model": "Workstation",
+                },
+                "bios": [{"Version": "VRTUAL - 4001228"}],
+                "baseboard": [],
+            }
+        )
+    )
+    assert isinstance(corroborated_hypervisor, VirtualizationObservation)
+    assert corroborated_hypervisor.running_in_vm is True
+
+
+def test_virtualization_contradictory_incomplete_and_ambiguous_evidence() -> None:
+    # Indeterminate VM status + HypervisorPresent=True + VirtualizationFirmwareEnabled=True -> UNKNOWN (BLOCKED)
+    oem_masked_vm = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=True,
+                hypervisor_present=True,
+                running_in_vm=None,
+                nested_virtualization_verified=None,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert oem_masked_vm.status is PreflightStatus.BLOCKED
+    assert _cap_state(oem_masked_vm, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
+
+    # Indeterminate VM status + incomplete HypervisorPresent=None + VirtualizationFirmwareEnabled=True -> UNKNOWN
+    incomplete_hypervisor = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=True,
+                hypervisor_present=None,
+                running_in_vm=None,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert incomplete_hypervisor.status is PreflightStatus.BLOCKED
+    assert _cap_state(incomplete_hypervisor, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
+
+    # Indeterminate VM status + HypervisorPresent=False + VirtualizationFirmwareEnabled=True -> AVAILABLE
+    bare_metal_no_hypervisor = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=True,
+                hypervisor_present=False,
+                running_in_vm=None,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert bare_metal_no_hypervisor.status is PreflightStatus.READY
+    fw_cap = bare_metal_no_hypervisor.get_capability(CAPABILITY_VIRTUALIZATION_FIRMWARE)
+    assert fw_cap is not None
+    assert fw_cap.state is CapabilityState.AVAILABLE
+    assert fw_cap.observed["running_in_vm"] is None
+
+    # Indeterminate VM status + HypervisorPresent=False + VirtualizationFirmwareEnabled=False -> UNAVAILABLE
+    bare_metal_fw_disabled = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=False,
+                hypervisor_present=False,
+                running_in_vm=None,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert bare_metal_fw_disabled.status is PreflightStatus.BLOCKED
+    assert _cap_state(bare_metal_fw_disabled, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNAVAILABLE
+
+    # Contradictory: confirmed VM + HypervisorPresent=False (even if VirtFW=True or nested_verified=True) -> UNKNOWN
+    contradictory_stealthed_vm = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=True,
+                hypervisor_present=False,
+                running_in_vm=True,
+                nested_virtualization_verified=True,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert contradictory_stealthed_vm.status is PreflightStatus.BLOCKED
+    assert _cap_state(contradictory_stealthed_vm, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
+
+    # Validated nested virtualization inside VM -> AVAILABLE
+    verified_nested_vm = inspect_windows_preflight(
+        probe=_FakeProbe(
+            virt_obs=VirtualizationObservation(
+                vm_monitor_mode_extensions=True,
+                slat_extensions=True,
+                virtualization_firmware_enabled=True,
+                hypervisor_present=True,
+                running_in_vm=True,
+                nested_virtualization_verified=True,
+            )
+        ),
+        evaluated_at=T0,
+    )
+    assert verified_nested_vm.status is PreflightStatus.READY
+    assert _cap_state(verified_nested_vm, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.AVAILABLE
+
+    # Multi-socket contradictory / incomplete processor flags fail closed.
+    multi_socket_disabled = parse_virtualization_output(
+        json.dumps(
+            {
+                "processors": [
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": True,
+                    },
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": False,
+                    },
+                ],
+                "computer_system": {
+                    "HypervisorPresent": False,
+                    "Manufacturer": "Dell Inc.",
+                    "Model": "Precision",
+                },
+            }
+        )
+    )
+    assert isinstance(multi_socket_disabled, VirtualizationObservation)
+    multi_disabled_res = inspect_windows_preflight(
+        probe=_FakeProbe(virt_obs=multi_socket_disabled),
+        evaluated_at=T0,
+    )
+    assert multi_disabled_res.status is PreflightStatus.BLOCKED
+    assert _cap_state(multi_disabled_res, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNAVAILABLE
+
+    multi_socket_incomplete = parse_virtualization_output(
+        json.dumps(
+            {
+                "processors": [
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": True,
+                    },
+                    {
+                        "VMMonitorModeExtensions": True,
+                        "SecondLevelAddressTranslationExtensions": True,
+                        "VirtualizationFirmwareEnabled": None,
+                    },
+                ],
+                "computer_system": {
+                    "HypervisorPresent": False,
+                    "Manufacturer": "Dell Inc.",
+                    "Model": "Precision",
+                },
+            }
+        )
+    )
+    assert isinstance(multi_socket_incomplete, VirtualizationObservation)
+    multi_incomplete_res = inspect_windows_preflight(
+        probe=_FakeProbe(virt_obs=multi_socket_incomplete),
+        evaluated_at=T0,
+    )
+    assert multi_incomplete_res.status is PreflightStatus.BLOCKED
+    assert _cap_state(multi_incomplete_res, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.UNKNOWN
+
+    # Malformed optional bios / baseboard shapes fail closed.
+    base_payload = {
+        "processors": [
+            {
+                "VMMonitorModeExtensions": True,
+                "SecondLevelAddressTranslationExtensions": True,
+                "VirtualizationFirmwareEnabled": True,
+            }
+        ],
+        "computer_system": {
+            "HypervisorPresent": False,
+            "Manufacturer": "Dell Inc.",
+            "Model": "XPS 15",
+        },
+    }
+    for bad_key, bad_val in (
+        ("bios", "VMware"),
+        ("bios", 123),
+        ("bios", ["not-a-mapping"]),
+        ("baseboard", ["not-a-mapping"]),
+        ("baseboard", [{"Product": "x"}] * 17),
+    ):
+        malformed = dict(base_payload, **{bad_key: bad_val})
+        assert parse_virtualization_output(json.dumps(malformed)) == HostProbeFailure("malformed_output")
 
 
 def test_resource_thresholds_exact_minimums_and_below_minimums() -> None:
@@ -821,8 +1246,14 @@ def test_subprocess_policy_powershell_missing_timeout_and_malformed_outputs(
         slat_extensions=True,
         virtualization_firmware_enabled=True,
         hypervisor_present=False,
-        running_in_vm=False,
+        running_in_vm=None,
     )
+    bare_metal_eval = inspect_windows_preflight(
+        probe=_FakeProbe(virt_obs=virt),
+        evaluated_at=T0,
+    )
+    assert bare_metal_eval.status is PreflightStatus.READY
+    assert _cap_state(bare_metal_eval, CAPABILITY_VIRTUALIZATION_FIRMWARE) is CapabilityState.AVAILABLE
     assert len(recorded_calls) == 2
     for call in recorded_calls:
         assert call["shell"] is False
@@ -997,7 +1428,10 @@ def test_privacy_sanitization_no_paths_usernames_env_or_raw_output(
                         "HypervisorPresent": True,
                         "Manufacturer": "PrivateCorpOEM",
                         "Model": "AlicePrivateLaptop-XYZ",
+                        "SystemFamily": "AliceSecretFamily",
                     },
+                    "bios": [{"Manufacturer": "AlicePrivateBIOS", "SMBIOSBIOSVersion": "AliceBIOSv1"}],
+                    "baseboard": [{"Manufacturer": "AlicePrivateBoard", "Product": "AliceBoard-9"}],
                 }
             )
         ),
@@ -1012,6 +1446,11 @@ def test_privacy_sanitization_no_paths_usernames_env_or_raw_output(
         "UPGRADEPROOF_SECRET_TOKEN",
         "PrivateCorpOEM",
         "AlicePrivateLaptop-XYZ",
+        "AliceSecretFamily",
+        "AlicePrivateBIOS",
+        "AliceBIOSv1",
+        "AlicePrivateBoard",
+        "AliceBoard-9",
         r"C:\Users",
     ):
         assert sensitive not in exported

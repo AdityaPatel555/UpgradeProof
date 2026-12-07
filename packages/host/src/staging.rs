@@ -221,6 +221,51 @@ pub struct CleanupReport {
     pub reparse_relative_paths: Vec<String>,
 }
 
+/// Verified canonical per-run staging directories confirmed for initial WSB generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedInitialStaging {
+    pub run_id: String,
+    pub run_root: PathBuf,
+    pub input_root: PathBuf,
+    pub output_root: PathBuf,
+}
+
+/// Categorized failure from [`StagingManager::verify_initial_staging_for_wsb`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InitialStagingError {
+    InvalidRunId(String),
+    RootChanged(String),
+    OwnershipMismatch(String),
+    InvalidLifecycleState(String),
+    InvalidLayout(String),
+    PathEscape(String),
+    NonEmptyOutput(String),
+    IoError(String, Option<io::ErrorKind>),
+}
+
+impl InitialStagingError {
+    pub(crate) fn into_staging_error(self) -> StagingError {
+        match self {
+            Self::InvalidRunId(msg) => StagingError::new(StagingErrorKind::InvalidRunId, msg),
+            Self::RootChanged(msg) => StagingError::new(StagingErrorKind::RootChanged, msg),
+            Self::OwnershipMismatch(msg) => {
+                StagingError::new(StagingErrorKind::CleanupRefused, msg)
+            }
+            Self::InvalidLifecycleState(msg) => {
+                StagingError::new(StagingErrorKind::RunNotQuiescent, msg)
+            }
+            Self::InvalidLayout(msg) => StagingError::new(StagingErrorKind::TargetNotFound, msg),
+            Self::PathEscape(msg) => StagingError::new(StagingErrorKind::PathEscape, msg),
+            Self::NonEmptyOutput(msg) => StagingError::new(StagingErrorKind::IoError, msg),
+            Self::IoError(msg, Some(kind)) => {
+                let err = io::Error::from(kind);
+                StagingError::with_io(StagingErrorKind::IoError, msg, &err)
+            }
+            Self::IoError(msg, None) => StagingError::new(StagingErrorKind::IoError, msg),
+        }
+    }
+}
+
 /// Trusted host manager for isolated per-run Windows Sandbox staging directories.
 #[derive(Debug, Clone)]
 pub struct StagingManager {
@@ -528,6 +573,88 @@ impl StagingManager {
         self.cleanup_verified_run_dir(validated_id.as_str(), quiescence)
     }
 
+    /// Validates that `staged` belongs to this [`StagingManager`], retains a canonical initial
+    /// layout free of reparse points, remains in [`GuestQuiescenceState::NeverStarted`], and has
+    /// an empty `output/` directory.
+    pub fn validate_initial_staging(&self, staged: &PreparedStaging) -> Result<(), StagingError> {
+        self.verify_initial_staging_for_wsb(staged)
+            .map(|_| ())
+            .map_err(InitialStagingError::into_staging_error)
+    }
+
+    pub(crate) fn verify_initial_staging_for_wsb(
+        &self,
+        staged: &PreparedStaging,
+    ) -> Result<VerifiedInitialStaging, InitialStagingError> {
+        if staged.quiescence_state() != GuestQuiescenceState::NeverStarted {
+            return Err(InitialStagingError::InvalidLifecycleState(format!(
+                "refusing initial configuration while guest quiescence state is {:?}",
+                staged.quiescence_state()
+            )));
+        }
+
+        let validated_id = validate_run_id(&staged.run_id, self.config.max_run_id_len)
+            .map_err(|err| InitialStagingError::InvalidRunId(err.message().to_owned()))?;
+
+        self.revalidate_roots().map_err(|err| match err.kind() {
+            StagingErrorKind::PathEscape => {
+                InitialStagingError::PathEscape(err.message().to_owned())
+            }
+            _ => InitialStagingError::RootChanged(err.message().to_owned()),
+        })?;
+
+        let expected_run = self.canonical_staging_root.join(validated_id.as_str());
+        let expected_input = expected_run.join("input");
+        let expected_output = expected_run.join("output");
+        if has_non_canonical_raw_segments(&staged.run_root)
+            || has_non_canonical_raw_segments(&staged.input_root)
+            || has_non_canonical_raw_segments(&staged.output_root)
+            || !paths_equal(&staged.run_root, &expected_run)
+            || !paths_equal(&staged.input_root, &expected_input)
+            || !paths_equal(&staged.output_root, &expected_output)
+        {
+            return Err(InitialStagingError::OwnershipMismatch(
+                "prepared staging paths do not match this StagingManager's canonical run layout"
+                    .to_owned(),
+            ));
+        }
+
+        let canon_run =
+            verify_boundary_dir(&self.canonical_staging_root, &expected_run, "run_root")?;
+        let canon_input = verify_boundary_dir(&canon_run, &canon_run.join("input"), "input")?;
+        let _canon_artifacts = verify_boundary_dir(
+            &canon_input,
+            &canon_input.join("artifacts"),
+            "input/artifacts",
+        )?;
+        let _canon_scripts =
+            verify_boundary_dir(&canon_input, &canon_input.join("scripts"), "input/scripts")?;
+        let canon_output = verify_boundary_dir(&canon_run, &canon_run.join("output"), "output")?;
+
+        match is_dir_empty(&canon_output) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(InitialStagingError::NonEmptyOutput(
+                    "output directory must be empty before initial configuration generation"
+                        .to_owned(),
+                ));
+            }
+            Err(err) => {
+                return Err(InitialStagingError::IoError(
+                    "failed to inspect output directory emptiness".to_owned(),
+                    err.io_kind(),
+                ));
+            }
+        }
+
+        Ok(VerifiedInitialStaging {
+            run_id: validated_id.as_str().to_owned(),
+            run_root: canon_run,
+            input_root: canon_input,
+            output_root: canon_output,
+        })
+    }
+
     fn cleanup_verified_run_dir(
         &self,
         run_id: &str,
@@ -768,7 +895,7 @@ fn verify_created_subdir(parent_canonical: &Path, child: &Path) -> Result<PathBu
     Ok(child_canonical)
 }
 
-fn ensure_dir_empty(dir: &Path) -> Result<(), StagingError> {
+fn is_dir_empty(dir: &Path) -> Result<bool, StagingError> {
     let mut iter = fs::read_dir(dir).map_err(|err| {
         StagingError::with_io(
             StagingErrorKind::IoError,
@@ -776,13 +903,84 @@ fn ensure_dir_empty(dir: &Path) -> Result<(), StagingError> {
             &err,
         )
     })?;
-    if iter.next().is_some() {
+    Ok(iter.next().is_none())
+}
+
+fn ensure_dir_empty(dir: &Path) -> Result<(), StagingError> {
+    if !is_dir_empty(dir)? {
         return Err(StagingError::new(
             StagingErrorKind::IoError,
             "newly prepared output directory is unexpectedly non-empty",
         ));
     }
     Ok(())
+}
+
+fn has_non_canonical_raw_segments(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return true;
+    };
+    let rest = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let after_root = if rest.len() >= 3
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+        && matches!(rest.as_bytes()[2], b'\\' | b'/')
+    {
+        &rest[3..]
+    } else if let Some(unix_rest) = rest.strip_prefix('/') {
+        unix_rest
+    } else {
+        return true;
+    };
+    if after_root.is_empty() || after_root.ends_with(['\\', '/']) {
+        return true;
+    }
+    after_root
+        .split(['\\', '/'])
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn verify_boundary_dir(
+    expected_parent: &Path,
+    candidate: &Path,
+    label: &str,
+) -> Result<PathBuf, InitialStagingError> {
+    check_single_dir_no_reparse(candidate, StagingErrorKind::TargetNotFound).map_err(|err| {
+        match err.kind() {
+            StagingErrorKind::PathEscape => InitialStagingError::PathEscape(format!(
+                "{label} directory is a symlink, junction, or reparse point"
+            )),
+            StagingErrorKind::TargetNotFound => InitialStagingError::InvalidLayout(format!(
+                "required staging directory {label} is missing or not a directory"
+            )),
+            _ => InitialStagingError::IoError(
+                format!("failed to inspect staging directory {label}"),
+                err.io_kind(),
+            ),
+        }
+    })?;
+
+    let (_identity, canon) =
+        inspect_dir_identity_and_canonical(candidate).map_err(|err| match err.kind() {
+            StagingErrorKind::PathEscape => InitialStagingError::PathEscape(format!(
+                "{label} directory handle resolved to a reparse point or junction"
+            )),
+            _ => InitialStagingError::InvalidLayout(format!(
+                "required staging directory {label} could not be verified as a canonical directory"
+            )),
+        })?;
+
+    if !is_strict_subpath(expected_parent, &canon)
+        || !canon
+            .parent()
+            .is_some_and(|p| paths_equal(p, expected_parent))
+    {
+        return Err(InitialStagingError::PathEscape(format!(
+            "{label} directory escaped expected canonical parent"
+        )));
+    }
+
+    Ok(canon)
 }
 
 fn rollback_created_dirs(run_dir: &Path, created_dirs: Vec<PathBuf>) -> Result<(), StagingError> {
